@@ -26,7 +26,7 @@ For a uv project, use `uv add pixtreme-train` or
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
 `docstring-parser>=0.16`, NumPy, `Pillow>=11`, `pixtreme>=2.31.0`,
 `pixtreme-transport-ffmpeg>=0.7.0`, `pixtreme-transport-nvdec>=0.12.0`,
-`pixtreme-transport-nvenc>=0.12.0`, `pixtreme-transport-video>=0.1.4`,
+`pixtreme-transport-nvenc>=0.12.0`, `pixtreme-transport-video>=0.1.5`,
 `pydantic>=2.9`, `PyYAML>=6`, and
 `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=2.7.0`, and the
 `webui` extra adds `fastapi>=0.115` and `uvicorn>=0.30`.
@@ -115,7 +115,10 @@ writes `config.yaml` with resolved defaults, `environment.json`, numbered JSONL
 segments under `records/`, a consolidated `training.jsonl` when the run
 completes or stops on the first signal (not when it fails), and
 `checkpoint_XXXXXXXX.pt` files. Updates record their loss/metrics and learning
-rates. Evaluations add reports under the run directory.
+rates. The default step also records `grad_norm/main`, the main network's total
+L2 gradient norm before clipping. Model-specific steps use
+`grad_norm/<network name>` for each network. Evaluations add reports under the
+run directory.
 
 ### Common configuration and training parts
 
@@ -146,6 +149,7 @@ continues from the saved count when resuming a checkpoint.
 | `iterations`, `device`, `checkpoint_interval` | Required. Iteration and checkpoint intervals are positive. |
 | `seed` | Optional nonnegative integer. Omit the key to choose a random seed once when starting a new run; `null` is rejected. The actual seed is saved in `config.yaml` and each checkpoint's configuration. Reuse that saved configuration to repeat the run. |
 | `precision` | `bf16` by default, or `fp32`. Parameters and optimizer state remain float32. |
+| `gradient_clip_norm` | `null` by default (no clipping), or a positive finite number. Limits the total L2 gradient norm before the optimizer update; records retain the norm before clipping. Invalid bounds are rejected before the first update. |
 | `channels_last` | Boolean, default `false`; stores all networks' 4D weights and 4D tensor inputs in channels_last order, including EMA evaluation inputs. Shapes and values are unchanged. Video tensors with five or more dimensions keep their existing layout. |
 | `cudnn_benchmark` | Boolean, default `false`; enables cuDNN convolution algorithm benchmarking during training and restores the caller's flag on success or failure. When false, the caller's flag is left alone. |
 | `compile` | `null` by default, or a [torch.compile mode](https://docs.pytorch.org/docs/stable/generated/torch.compile.html): `default`, `reduce-overhead`, `max-autotune`, `max-autotune-no-cudagraphs`. Compiles each registered network's forward; checkpoint, EMA and exported weight names stay unchanged. Initial compilation takes time and may use additional memory. |
@@ -193,6 +197,17 @@ checks in `check_config`, comparisons between the saved and requested
 configurations in `check_resume(cls, saved_config, requested_config)`, and instance
 state restoration in `load_state_dict(self, state)`. Implement model record checks
 once in `check_checkpoint` so resume and inference share the same interpretation.
+
+`TrainingStep.gradient_clip_norm` defaults to `None`. The runner sets this
+attribute from resolved `train.gradient_clip_norm` after construction and before
+`initialize` or `load_state_dict`, preserving existing constructor signatures.
+A model-specific step that performs its own optimizer updates should call
+`check_finite_gradients(network.parameters(), max_norm=self.gradient_clip_norm)`
+after backward, after undoing any loss scaling and finishing any gradient
+accumulation, and before `optimizer.step()`. The helper returns the total L2 norm
+before clipping as a scalar torch tensor. Add `float(norm)` as
+`grad_norm/<network name>` in the step's returned record for each network.
+The default step performs these operations automatically.
 
 A custom dataset receives `seed` and `device`, resolves its own
 configuration through an optional `resolve_config` method, and can provide paired
@@ -722,7 +737,7 @@ Use a separate destination for each material whose LQ you want to retain.
 | `scene_cut_probability` | `0.0`; mixing needs at least two frames and two distinct materials. Evaluation forbids mixing. |
 | `crop_size` | `null`, or GT crop size divisible by `scale`, selected before LQ reduction and temporal compression; it is the final GT size unless `patch_size` is set. Clips can mix source dimensions when a common crop is set. |
 | `augment` | `false`; evaluation requires `false`. Transpose must preserve batch dimensions. |
-| `colorspace`, `gamma` | `Rec.709`, `Rec.709`; RGB output color. Source color comes from video metadata. |
+| `colorspace`, `gamma` | `Rec.709`, `Rec.709`; RGB color of GT and decoded LQ. With `temporal_compression`, the encoder input primaries/transfer and HEVC declaration come from the source, independently of these settings. |
 | `temporal_compression` | `null`, or a HEVC settings mapping as below. |
 | `lq_resize` | `rgb`; `ycbcr` selects source YCbCr reduction before encoder conversion and requires `temporal_compression`. Applies to training and evaluation. |
 | `decode_retries` | `2`; nonnegative integer number of extra attempts after a source or LQ decoding failure, excluding the first attempt. `0` disables retries. Applies to all video data types. |
@@ -821,13 +836,14 @@ The reader preserves the source PixelBuffer's format, bit depth and color
 declarations. On the GPU, pixtreme's `from_pixel_buffer` expands it to a float32
 YCbCr Frame, `transform.resize` applies area reduction, and `to_pixel_buffer`
 converts once to the encoder input. Source primaries, transfer, matrix, range
-and chroma position govern unpacking; the selected output color, matrix, range,
-bit depth and left chroma position govern the encoder input and its HEVC
-declaration. Chroma is interpolated while expanding subsampled source pixels to
+and chroma position govern unpacking. Source primaries and transfer also govern
+the encoder input and its HEVC declaration; the compression settings select its
+matrix, range and bit depth, with left chroma position. Chroma is interpolated while expanding subsampled source pixels to
 a Frame. This route does not retain the source plane grids during reduction.
 GT and decoded LQ remain RGB in the configured `colorspace`/`gamma`. Crops still
 precede reduction; patches and augmentation still follow compression. The
-default `lq_resize: rgb` retains the existing RGB conversion and reduction.
+default `lq_resize: rgb` converts to source RGB before reduction and compression;
+conversion to the configured training color follows decode.
 This option requires pixtreme's public `from_pixel_buffer`, `transform.resize`
 and `to_pixel_buffer` interfaces; it is supported with pixtreme 2.27.5.
 
@@ -926,6 +942,16 @@ Numeric settings accept a scalar, an inclusive range (`[min, max]` or
 | `matrix`, `range` | `BT.709`, `legal`; matrices also accept `BT.601`/`BT.2020`, ranges also accept `full`. |
 | `frame_rate` | `null`: source average display rate divided by `frame_step`; a positive rational such as `"30000/1001"` overrides it. For one-frame sources, the rate is the reciprocal of the frame's packet duration in seconds, divided by `frame_step`. A missing or nonpositive duration requires an explicit rate. |
 | `motion_vectors`, `residuals`, `frame_types` | `false`; request `mv`, `residual`, `frame_type` GPU fields. |
+
+For a scene-mixed clip, the first material determines the frame rate. One
+compressed clip or whole-video stream also uses the resolved primaries and
+transfer of its first selected frame. Later frames with a different color are
+converted on the GPU to that color before encoding; a color change does not
+split the stream or reset its references. Known decoder declarations take
+precedence, missing declarations use the container color saved in the index,
+and remaining unknown attributes use pixtreme's conversion defaults. GT and
+decoded LQ are returned in the configured training color. An LQ MP4 export
+retains the same source-color HEVC stream used for evaluation.
 
 Omitting `references` or `vbv_buffer_size`, or setting either to `null`, preserves
 the encoder's defaults. `choices` must contain integers; it cannot mix `null`
@@ -1248,7 +1274,8 @@ The following helpers are also public for custom training steps:
 | `image_paths(directory, *, prefixes=())` | Lists supported direct child images in filename order, rejecting an empty selection. `augment_images(images, *, hflip, vflip, transpose)` applies matching spatial transforms to a mapping of tensors. |
 | `video_paths(directory, *, prefixes=())` | Recursively lists supported visible video files in path order, rejecting an empty selection. Prefixes select filenames at every depth. Directory inputs to video datasets use this collector; explicit files retain their order and repetitions. |
 | `warmup_cosine_factor(completed, *, warmup, total, minimum)` | Returns the learning rate coefficient for `completed` updates. Set `warmup=0` for cosine decay from `1.0` at zero updates to `minimum` at `total`; positive warmup lengths first increase the coefficient linearly. Requires `0 <= warmup < total` and `0 <= minimum <= 1`. |
-| `update_ema(average, model, *, decay)` | Averages floating state and copies nonfloating state. `check_finite_loss(loss, *, iteration)` and `check_finite_gradients(parameters)` reject nonfinite values; finite gradients are not clipped. |
+| `update_ema(average, model, *, decay)` | Averages floating state and copies nonfloating state. `check_finite_loss(loss, *, iteration)` rejects nonfinite loss values. |
+| `check_finite_gradients(parameters, *, max_norm=None)` | Rejects a nonfinite total gradient norm and returns the total L2 norm before clipping as a scalar torch tensor. With `None`, finite gradients remain unchanged; a positive finite `max_norm` clips their total L2 norm before the optimizer update. The existing `check_finite_gradients(parameters)` call remains valid. |
 | `release_gpu_memory(device)` | Returns unused torch and CuPy allocator blocks for a CUDA device. |
 | `training_signals()` | Context manager exposing the first interruption to the training loop and escalating a second signal. `worker_signals(worker_id)` configures a DataLoader worker; `stop_loader_workers(iterator)` requests shutdown, waits up to five seconds and reaps survivors. |
 
@@ -1263,9 +1290,10 @@ saved configuration, including data sources, degradation, color, batch size and
 prefetch depth. Version 2 checkpoints lacking `supply_timeout` use `600` seconds;
 those lacking `sample_threads` or `supply_processes` use `1`; missing
 network execution options mean `channels_last: false`, `cudnn_benchmark: false`,
-and `compile: null`. These options may change on resume in either direction
-without converting checkpoint weights. Model
-steps may further restrict resumption. The next sample follows the last completed
+and `compile: null`. Checkpoints lacking `gradient_clip_norm` use `null` (no
+clipping). The gradient bound must match when resuming. Network execution options
+may change on resume in either direction without converting checkpoint weights.
+Model steps may further restrict resumption. The next sample follows the last completed
 update; unused prefetched samples are regenerated.
 
 Version 2 also records `supply_rng`, the Python, NumPy, torch and CUDA RNG
@@ -1339,6 +1367,18 @@ saved or reused checkpoint, or `None` when none is available. After catching thi
 exception, end the process and start a new process using `--resume`; do not
 continue training in that process, because the CUDA state may be unusable.
 Shutdown bounds its process joins and terminates a supplier that does not return. Unfinished native calls do not prevent the caller's process from exiting.
+
+### Migration of video temporal-compression color
+
+Video data now encodes temporal-compression LQ in the source's primaries and
+transfer, then converts the decoded RGB to `colorspace` / `gamma`. Configurations
+whose training color differs from the source color receive different LQ values
+and may produce different evaluation metrics. Start a new training run when
+changing to this degradation order. There is no setting to retain encoding in
+the training color. When source and training colors match, LQ pixels, compressed
+streams and metrics are unchanged. Direct `TemporalCompression.apply`,
+`encode_hevc` and `encode_hevc_pictures` calls retain their existing meaning:
+their color arguments describe the frames supplied by the caller.
 
 ### Migration from 0.3.x
 
