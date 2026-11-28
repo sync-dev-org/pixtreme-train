@@ -53,6 +53,31 @@ Compressed packets and bitstreams pass through host memory.
 The run's `environment.json` records both `pixtreme-transport-nvenc` and
 `pixtreme-transport-nvdec` package versions alongside pixtreme and torch.
 
+**Reading the reference comparisons below.** The listed limits are assertion
+thresholds for the stated inputs and comparison conditions.
+GPU checks use the installation requirements above and the codec capabilities
+named in each comparison. CPU checks are identified explicitly. Compare runs
+with matching material, seed, device, driver, package versions and arithmetic
+settings; the throughput measurements below do not establish the environment
+of every correctness check.
+
+The **measured GPU reference environment** for the x3/absolute resize,
+independent color, EXR half, training precision, individual execution-option,
+and calibration numerical comparisons below is Linux x86_64, CPython `3.13.7`,
+torch `2.14.1+cu132`, CUDA `13.2`, pixtreme `2.34.0`, NumPy `2.5.4`, and an
+NVIDIA RTX A6000. The image comparisons also record driver `616.92` and CuPy
+`14.2.0`. Their bounds apply to the stated inputs, algorithms and execution
+environment.
+
+For tensor comparisons, `atol` and `rtol` mean
+`abs(actual - reference) <= atol + rtol * abs(reference)` element by element.
+Where a table says **float32 tolerance**, the limits are `atol=1e-5`,
+`rtol=1.3e-6` (torch's float32 comparison defaults). **Scalar tolerance** means
+`abs(actual - reference) <= max(1e-12, 1e-6 * abs(reference))`.
+**Exact** means zero numerical error, with order, identifiers and other discrete
+fields compared directly. These definitions also distinguish a numerical
+reference from repeating the same operation to check reproducibility.
+
 ## Train an image model
 
 Save this module as `my_trainer.py` on Python's import path:
@@ -294,6 +319,70 @@ writing are outside the throughput timer. RSS sums add resident memory across
 the learner and suppliers, counting a shared memory page in each process
 that maps it. The sum therefore differs from the host's physical memory
 usage. Physical GPU memory peaks were not measured.
+
+**Training reference comparisons.** The following CPU checks use float32
+parameters and inputs. Scalar and float32 tolerances have the meanings given
+above; custom networks and steps supply their own mathematical references.
+
+| Component | Reference and comparison conditions | Limit |
+| --- | --- | --- |
+| `l1`, `mse` | Mean absolute/squared differences. Predictions `[1, -2]` against `[0, 0]` give `1.5` and `2.5`. | Scalar tolerance. |
+| `charbonnier` | `mean(sqrt((prediction-target)^2 + eps^2))`, default `eps=1e-12`. The same pair with `eps=2` gives `(sqrt(5)+sqrt(8))/2`; zero difference gives `eps`. | Scalar tolerance; zero difference with default epsilon uses absolute error `1e-18`. |
+| `DefaultStep.step` | Scalar network `prediction=weight*lq`, initial weight `1`, `lq=1`, `gt=0`, L1/MSE weights `2`/`3`, SGD initial LR `0.2`, warmup `2`, total `6`, EMA decay `0.75`: first loss `5`, gradient norm `8`, update LR `0.1`, new weight `0.2`, EMA `0.8`. | Scalar tolerance. CPU `bf16` configuration performs this update without CUDA autocast. |
+| `sgd`, `adam`, `adamw` | Factories are the corresponding `torch.optim.SGD`, `Adam`, `AdamW` classes and pass through arguments (checked with LR `0.04`, weight decay `0.2`). CPU Linear network save/restore reproduces the next update for each optimizer. | Arguments and restored state/next update exact. Separate three-update MSE comparisons against independently constructed torch optimizers check SGD and Adam parameters exactly. |
+| `check_finite_gradients`, `gradient_clip_norm` | Gradients `[3, -4, 12]` have total L2 norm `13`. Bound `5` reduces the norm to `5` and preserves direction; no bound or bound `20` preserves the gradients. A Linear network with gradient `-9.5*[3,4,1]` follows the corresponding clipped SGD update. | Norms use scalar tolerance, direction and updated parameters use float32 tolerance; unclipped gradients are exact. |
+| `update_ema` | Floating state follows `decay*previous + (1-decay)*source`; integer/bool state copies the source. Checks cover decay `0`, `0.75`, `1`, parameters and buffers. | Floating state uses float32 tolerance; nonfloating copies and restored EMA state are exact. |
+| `warmup_cosine_factor`, `warmup_cosine` | For completed count `c < warmup`, coefficient `(c+1)/warmup`; thereafter `minimum + (1-minimum)*(1+cos(pi*(c-warmup)/(total-warmup)))/2`, ending at `minimum`. With warmup `0`, total `6`, minimum `0.2`, counts `0..6` give approximately `[1, .94641016, .8, .6, .4, .25358984, .2]`. | Scalar tolerance for coefficients and learning rates, including continuation after restoring the scheduler. |
+| Custom `TrainingStep` | A CPU example updates discriminator then generator with SGD LR `0.1`, giving weights `D=0.4`, `G=0.988`, while auxiliary weight `0.25` stays fixed. | Scalar tolerance for analytical weights; restoring the next update is exact. |
+
+The GPU precision reference uses the measured GPU reference environment
+and an independently assembled torch update: the same initial float32
+`Linear(3, 4)` weights and bias, a signed batch of three vectors,
+`0.4 * L1 + 1.3 * MSE`, Adam (`lr=0.007`, `betas=(0.8, 0.95)`, `eps=1e-7`),
+and EMA decay `0.75`. For `bf16`, only the reference forward uses CUDA bf16
+autocast; predictions become float32 before loss and backward. For `fp32`,
+the reference forward runs without autocast. Total and component losses use
+the larger of absolute tolerance `1e-7` and relative tolerance `1e-6`;
+parameter gradients, updated parameters, Adam moments and EMA weights use
+`atol=1e-7`, `rtol=1e-6`. Losses, parameters, gradients, optimizer state, EMA
+and saved weights remain float32. All measured errors were zero; the bounds
+allow float32 arithmetic rounding in this same-precision comparison. The
+reference follows [PyTorch AMP](https://docs.pytorch.org/docs/2.15/amp.html).
+
+The execution-option reference uses a bias-free 3-to-3, 3x3 convolution,
+8x8 RGB ramps from `0` to `0.25`, `GT=LQ*0.75`, batch `2`, seed `23`, bf16,
+MSE, Adam LR `2e-4`, and 20 updates. Individual-option comparisons use EMA
+decay `0.5` and the measured GPU reference environment. The eager
+reference disables all three execution options and starts with cuDNN
+benchmarking disabled. Each compared run enables only the option in its row:
+
+| Individual execution option | Maximum measured absolute loss error versus eager |
+| --- | --- |
+| `channels_last: true` | `1.87e-9` |
+| `cudnn_benchmark: true` | `0` |
+| `compile: default` | `0` |
+| `compile: reduce-overhead` | `0` |
+| `compile: max-autotune` | `0` |
+| `compile: max-autotune-no-cudagraphs` | `0` |
+
+For each option, all 20 losses use absolute tolerance `1e-8` and relative
+tolerance `0`. Final training and EMA weights use `atol=1e-7`, `rtol=1e-6`;
+weight shapes and names agree exactly. Measured training and EMA weights were
+exact for all six options. The loss bound allows several float32 rounding
+units around the measured losses near `0.02`; weight bounds allow float32
+rounding. These fixed input comparisons follow
+[PyTorch's numerical accuracy guidance](https://docs.pytorch.org/docs/2.15/notes/numerical_accuracy.html);
+other networks, inputs, GPUs and package versions can select different
+algorithms and have different numerical errors. The four separate compile
+comparisons run in the default test selection.
+
+The joint execution-options comparison uses the same convolution reference,
+with EMA decay `0.5` or no EMA. With `channels_last`, `cudnn_benchmark` and
+`compile: reduce-overhead` enabled together, final loss differs from the
+same-seed eager run by at most `5e-6`; restored/exported weights are exact.
+That joint limit describes this combination. The layout check independently
+preserves 4D input values exactly and leaves 5D video layout unchanged; the
+benchmark flag check restores its prior boolean value after training.
 
 Suppliers import registration modules and construct the selected data factory
 from configuration. Define data factories at module scope in importable Python
@@ -560,6 +649,126 @@ reading, color handling and tensor conversion.
 reference_color=None, output_color=None, device="cuda", value_clipping="codec_only",
 seed=None)` wraps explicit input/reference pairs.
 
+**Image and degradation reference comparisons.** These checks use float32
+RGB on the GPU unless identified as CPU. Degradation-only references start and
+finish in ACES2065-1/linear unless another color is specified. Dimensions below
+are height x width; tensor shapes include the channel axis where shown.
+
+| Operation | Reference and input conditions | Limit |
+| --- | --- | --- |
+| Integer image samples | Written 16x16 PNG/TIFF codes divided by `255` or `65535`, covering 8-bit RGB/gray and 16-bit gray/RGB, sRGB conversion round trip, patch `16`, augmentation off. | `atol=2e-6`, `rtol=2e-5`. |
+| EXR samples | Float32 16x16 ACES2065-1/linear ramp from `-0.2` to `1.8`, compared with the values written, including when format defaults supply missing color metadata. | Exact. Existing half-reader replay checks use a constant `1` image. |
+| EXR half samples | Known CPU binary16 values expanded to float32, written as a lossless ZIP-compressed 16x16 ACES2065-1/linear EXR: signed zero, positive/negative subnormals (including `2^-24`), smallest normals, fractions, adjacent-to-one values, and finite extrema `+/-65504`. | Exact GT/LQ (`atol=rtol=0`); measured error zero. Finite half values are exactly representable in float32, so decoding adds no rounding. |
+| Format readers | PNG, JPEG, BMP, TIFF, WebP and EXR constant images, 16/24 pixels per dimension, selected values `64/255` or `192/255`; EXR uses float32, raster formats use 8-bit storage. | `atol=2e-6`, `rtol=2e-5` for these constants; repeated reads preserve values exactly. |
+| `image_evaluation` | Known 27x37 PNG converted from sRGB to ACES linear, trimmed to 26x36; x2 LQ equals the 2x2 area average of GT. Crop markers do not cut a patch. | Float32 tolerance; repeating the evaluation number after unrelated training RNG draws is exact. |
+| `image_pair_evaluation` | Prepared 8x12 input/16x24 reference PNGs, scale `2`, declared ACES2065-1/linear; pixels compared with independently normalized codes over the full region. Nearest-neighbor x2 predictions use NumPy float64 MSE as the PSNR reference. | Pixel `atol=rtol=2e-6`; PSNR absolute error `1e-4` dB. |
+| `augment_images` | CPU integer tensors with different image dimensions; horizontal flip, then vertical flip, then transpose on the last two axes, all eight selections. | Exact values; original tensors unchanged. |
+| Pipeline `crop` | 48x48 coordinate ramps, GT patch `16` and LQ `8`; an additional GT reduction gives patches `8`/`4`. Corresponding LQ equals the area average of the selected GT region. | Float32 tolerance; the same numbered sample reproduces exactly. |
+| `apply_clip` | Three identical 32x40 frames, sampled blur sigma/compression quality/noise intensity, crop `16`, seeds `19`/`23`, sample `7`; compare with applying the once-selected values to one frame. | Exact pixels and final generator state. |
+| `color` with linear-light resize | 16x16 ACES linear grid containing `-0.1`/`1.4`; independently area-average the linear values and call public `pixtreme.color.rgb_to_rgb`, retaining each branch's final color. | `atol=rtol=1e-5` for this composed reference. |
+| `value_clipping` | The float32 EXR values above are retained by `codec_only`; `color_and_metrics` matches `torch.clamp(0,1)` after color conversion and before evaluation. | Pixels exact; evaluation metrics use scalar tolerance. |
+| Registered degradation extensions | Identity custom operation with an amount drawn from `[0.1,0.9]`, sample numbers `0`, `7`, `2**32`; compare bulk processing with the single-sample call order and selected values. | Calls, draws and returned sample pixels exact. The extension provides the reference for its own mathematics. |
+
+**Resize references.** Each axis uses source pixel center
+`(output_index + 0.5) * input_size / output_size - 0.5` and replicated edges.
+There is no separate antialias configuration key. The four filters use these
+CPU numerical references:
+
+| `resize.filter` | Numerical reference and antialias behavior |
+| --- | --- |
+| `area` | torch CPU `interpolate(mode="area")`: a 2x2 area average at x2, 3x3 at x3, and 2x3 for the absolute dimensions below. |
+| `bilinear` | torch CPU `interpolate(mode="bilinear", align_corners=False, antialias=False)`. |
+| `bicubic` | Independent separable cubic kernel with `a=-0.5`, without antialias widening: for distance `d=abs(x)`, `1.5*d^3-2.5*d^2+1` below `1`, `-0.5*d^3+2.5*d^2-4*d+2` below `2`, otherwise zero. Normalize each output's weights. |
+| `lanczos` | Antialiased Lanczos3 (`lanczos3-aa`); normalized separable weights `sinc(d/s)*sinc(d/(3*s))` for `abs(d)<3*s`, zero elsewhere, with `s=input_size/output_size` on each shrinking axis. At x2, `s=2` and support is `abs(d)<6`; `sinc(x)=sin(pi*x)/(pi*x)`, `sinc(0)=1`. |
+
+Cubic and Lanczos weights are normalized over the complete support before
+mapping samples onto replicated edges. All comparisons below use
+ACES2065-1/linear float32 RGB:
+
+| Reduction | Input and conditions | Output | Limit for each filter |
+| --- | --- | --- | --- |
+| x2 | `(3,14,18)` ramp from `-0.1` to `1.1` with a local `+0.7` grid. | `(3,7,9)` | `atol=rtol=3e-5`. |
+| x3 | `(3,18,30)` ramp, pixel-frequency checkerboard and corner impulses spanning `-1` to `2`. | `(3,6,10)` | `atol=rtol=3e-5`. |
+| Absolute `height=9, width=10` | The same 18x30 corpus, reduced by 2 vertically and 3 horizontally in both GT and LQ, keeping their ratio at 1. | `(3,9,10)` | `atol=rtol=3e-5`. |
+
+The x3 and absolute comparisons retain the x2 bound to allow float32
+coefficient, accumulation and output rounding; their largest measured absolute
+error was `3.90e-7`.
+
+With scale `1`, all four choices preserve values exactly, checked on a
+`(3,24,32)` ramp from `-0.3` to `1.7`. Reductions retain negative/above-one
+values; linear-light conversion occurs before filtering and returns to the
+input color afterward.
+
+**Color references.** Independent NumPy float64 references derive RGB/XYZ matrices from
+[BT.709](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en),
+[BT.2020](https://www.itu.int/rec/R-REC-BT.2020-2-201510-I/en) and
+[Academy AP0 coordinates](https://github.com/aces-aswf/aces-core/blob/main/lib/Lib.Academy.OutputTransform.ctl).
+ACES2065-1 uses the ACES white `(0.32168, 0.33767)`; sRGB/Rec.709 and Rec.2020
+use D65 `(0.3127, 0.3290)`. Differing whites use
+[Bradford adaptation](https://www.color.org/specifications/ICC.1-2022-05.pdf),
+matching the public `rgb_to_rgb` default, without tone mapping.
+The transfer references use the published
+[sRGB equations](https://registry.color.org/rgb-registry/srgb), BT.709 equations,
+and [ST 2084 PQ equations in BT.2100](https://www.itu.int/rec/R-REC-BT.2100-3-202502-I/en).
+Negative sRGB/Rec.709 values continue the lower linear branch; upper values
+continue the power branch. PQ applies its formula to the magnitude and restores
+the sign, with linear values normalized to 10,000 cd/m². No clipping is added.
+
+The corpus starts in ACES2065-1/linear and compares output in Rec.709/linear,
+Rec.2020/linear, sRGB/sRGB, Rec.709/Rec.709 and Rec.2020/PQ. It also compares
+sRGB/sRGB and Rec.709/Rec.709 intermediates followed by Rec.2020/linear, and a
+Rec.2020/PQ intermediate followed by Rec.709/linear. Inputs contain neutral
+values from -0.25 to 4, small signed values, transfer cut points and saturated
+and mixed RGB values. References round each intermediate image to float32.
+The bounds are `atol=rtol=3e-5`, except the PQ decode sequence uses
+`atol=3e-5, rtol=1e-4` because the steep inverse amplifies float32 signal
+rounding. Measured maximum absolute errors were `9.54e-7` without PQ,
+`9.30e-6` for PQ encoding and `2.26e-4` for the PQ decode sequence.
+
+BT.709's rounded constants leave a discontinuity: the two encoding equations
+at linear 0.018 differ by about `2.5e-4`. A component whose interval from the
+previous to the next float32 value spans the float64 cut may return either
+equation's result. The same rule applies to decoding at `4.5 * 0.018 = 0.081`.
+The result must match one candidate within the unchanged numerical bound.
+Inputs at least two float32 ULPs away use only
+their prescribed branch. The corpus checks both alternatives at the cut and
+the single-branch restriction away from it.
+
+**Filter and noise references.** Built-in filter steps are compared with the
+same `pixtreme.filter` public operation on the same Frame and parameter values,
+using `atol=rtol=2e-6`. These are integration comparisons. The common input is
+24x32 float32 RGB with values in `[0,1)` and the following settings:
+
+| Operation | Compared settings |
+| --- | --- |
+| `gaussian_blur` | `sigma=1.1` |
+| `box_blur`, `median_blur` | `size=3` |
+| `bilateral_blur` | `sigma_space=1`, `sigma_value=0.1` |
+| `directional_blur` | `angle=20`, `length=2` |
+| `lens_blur` | `radius=2` |
+| `spin_blur` | `angle=2` |
+| `zoom_blur` | `amount=0.1` |
+| `sharpen` | `amount=0.3` |
+| `unsharp_mask` | `sigma=1`, `amount=0.3` |
+| `difference_of_gaussians` | `sigma1=0.8`, `sigma2=1.3` |
+
+Separate signed-sharpening comparisons use a 16x16 float32 RGB ramp from
+`-0.1` to `1.1` in ACES2065-1/linear: `sharpen(amount=-0.3)` and
+`unsharp_mask(sigma=1, amount=-0.3)` match their public pixtreme operations
+with `atol=rtol=2e-6`.
+
+`compression_artifacts` uses that same public-operation reference and tolerance
+on 17x23 RGB values from `-0.3` to `1.7`, quality `83`, depths `8`/`10`/`16`,
+with 4:4:4 BT.601/full or 4:2:0 BT.709/legal. Custom all-one quantization tables
+for block sizes `4`/`8`/`16` use a separate 17x23 ramp from `-0.1` to `1.4`
+and depth selected from `[8,10,16]` with seed `7`, with the same tolerance.
+The original input is unchanged. Noise steps compare
+`input + pixtreme.generate.<operation>(...) - 0.5`, with the same
+`atol=rtol=2e-6`: 16x24 RGB from `-0.3` to `1.7`, seed `2**32-1`,
+`grain(intensity=0.2, size=1)`, `fractal_noise(scale=3)` or
+`turbulent_noise(scale=3)`.
+
 ### Direct preprocessing with Frames
 
 Given a GPU pixtreme Frame `image` and a validated `pipeline`, prepare its channels,
@@ -659,7 +868,10 @@ below. The existing `video_evaluation` behavior and defaults are unchanged.
 from pixtreme.train.common import VideoStreamEvaluationDataset
 
 dataset = VideoStreamEvaluationDataset(
-    paths=["source.mov"], frames=5, seed=17, device="cuda",
+    paths=["source.mov"],
+    frames=5,
+    seed=17,
+    device="cuda",
     temporal_compression={"gop_length": 10, "frame_types": True},
 )
 try:
@@ -1062,6 +1274,7 @@ own `close()` method:
 ```python
 from pixtreme.train.common import TemporalCompression
 
+
 class CustomVideoData:
     def __init__(self):
         self.temporal_compression = TemporalCompression({"gop_length": 10})
@@ -1091,9 +1304,14 @@ from pixtreme.train.common import video_decode_target
 
 pictures = reader.read_pictures(selection, decode_retries=2)
 fields, chosen = compression.apply(
-    pictures, generator, frame_rate=frame_rate, scale=2,
-    colorspace="Rec.709", gamma="Rec.709",
-    decode_retries=2, decode_target=f"LQ {video_decode_target(selection)}",
+    pictures,
+    generator,
+    frame_rate=frame_rate,
+    scale=2,
+    colorspace="Rec.709",
+    gamma="Rec.709",
+    decode_retries=2,
+    decode_target=f"LQ {video_decode_target(selection)}",
 )
 ```
 
@@ -1108,6 +1326,35 @@ The training runner closes data resources on completion, error and signal stop.
 Readers reuse bounded per-thread decoder sessions; samples retain valid pixel
 values after subsequent reads and after readers close.
 
+**Video reference comparisons.** Software references use independently built
+FFmpeg/ffprobe from FFmpeg-Builds (BtbN), source
+`n8.1.3-27-g8dca1586f4`, static GPL 8.1 build,
+`autobuild-2026-10-31-12-59`, Linux x86_64. The reference manifest, archive
+and extracted programs are SHA256-verified before use. Index and sampler
+checks run on the CPU; pixel checks use the GPU and the selected codec support
+listed in the installation table.
+
+| Operation | Reference and input conditions | Limit |
+| --- | --- | --- |
+| `VideoIndex.build`, seek | libx265 MOV, 12 frames at 6 fps, 256x192, 4:4:4 10-bit, GOP `4`, two B frames: display timestamps `i/6`, seek frame `6` to GOP start `4`, frame `3` to `0`; save/load preserves the index. | Frame order, rational timestamps, seeks and JSON exact. |
+| `ClipSampler` | One 12-frame/6 fps source, range `[1/2,2)`, stride `2`, GOP-aligned start, seed `34`: selection `[4,6,8]`, times `[2/3,1,4/3]`. Same-seed selections repeat. With two sources and six-frame clips over 300 draws, scene-cut probabilities `0`/`1` give `0`/`300` clips containing cuts; probability `0.35`, seed `812`, gives more than `70` and fewer than `140`. | Discrete selections/times exact. The count interval is a fixed-seed smoke check. |
+| NVDEC RGB source reading | Software-decoded 4:4:4 10-bit YUV plus independently applied BT.709 legal-range matrix/transfer, 256x192 source, B-frame seek, Rec.709 encoded or linear output; x2 LQ is the source RGB's area average. | RGB absolute error `5e-5`, `rtol=0`. |
+| `read_pictures` ownership | Eight 256x192 10-bit pictures, source display order/color/PTS; compare saved RGB conversions before and after another read and reader close. | Values and correspondence exact. |
+| Software source decode | Independent FFmpeg decode of ProRes 4:2:2 10-bit and 4:4:4 12-bit, 512x384, 6 fps with a five-second PTS offset, compared with uploaded GPU integer planes. | Code values and rational PTS exact. |
+| `VideoDataset` | Same numbered sample (`5`), three frames, x2, augmentation on/off; known coordinate pictures also check common crop `16` across mixed source dimensions and scenes. | Replay pixels/metadata exact; independent coordinate RGB absolute error `5e-5`, `rtol=0`. |
+| `VideoEvaluationDataset` | Order checks use two 12-frame/6 fps sources, three-frame clips, stride `2`, scale `1`, crop `16`, seed `91`: frame groups `(0,2,4)` and `(6,8,10)` in material order, source timestamps and reset flags. A separate coordinate-picture comparison uses mixed 256x192/320x224 sources, stride `1`, scale `2`, crop `16`, seed `127`. | Numbers/times exact; coordinate RGB absolute error `5e-5`, `rtol=0`. |
+| Whole-video streaming, source order | Uncompressed 12-frame/6 fps sources: delivery sizes `5`/`20` cover all 12 frames; size `3`, range `[1/6,1.7]`, stride `2` selects `(1,3,5,7,9)`. | Source numbers/times and continuity/reset flags exact, including the final short delivery. |
+| Whole-video streaming, compression | A 61-frame 512x384/24 fps source, selected range `[0,0.5]`, crop `384`, scale `2`, seed `17`, RGB/YCbCr routes, GOP `7`, B frames `2`, references `2`, QP `22`: compare delivery sizes `5`/`7`/`20`. The RGB size `20` case also compares LQ with one independent `TemporalCompression.apply` call on the uncompressed LQ. | GT/LQ/vector/residual/frame-type fields, PTS and selected compression settings exact across delivery sizes; independent RGB LQ exact. |
+| Multiple patches per clip | Independently apply recorded `patch_crop` and augmentation to one prepared clip's fields. Uncompressed patch `32` checks use scale `2`, no source crop and `1`/`2` patches per clip. Compressed patch `64` checks use `(patches,scale,crop)=(2,1,192)` or `(16,2,384)`, including GT/LQ/vector/residual fields. All use three-frame clips, augmentation and seed `91`. Separate batch-boundary checks use patch `64`, scale `1`, crop `192`, batch `4`, and `3`/`8` patches per clip. | Pixels match the independent field transforms exactly; shared timing/compression and clip/patch numbers are exact, including across batches. Sample `n` selects clip `n//k`, patch `n%k`. |
+| Decode retries | Successful source-picture and RGB/YCbCr LQ comparisons use two extra attempts after injected partial-decode failures, with the fault-free decode as reference and the same selection or encoded bytes. Separate limits `0`/`1` check bounded exhaustion and target diagnostics. | Successful retry pixels, fields, settings and subsequent RNG state exact; exhaustion makes exactly `1+decode_retries` attempts. |
+| `transform_video_fields` | Two-frame grids, GT 6x8 and LQ/vector/scalar 3x4, crop `(0,2,4,4)`, both flips, transpose and scale `0.5`. Image/scalar fields match independent slicing/flips/transposition/area averaging. Vector `(1,3)` becomes `(-1.5,-0.5)`; frame values `[5,8]` retain their tensor. | Image/scalar/vector values use float32 tolerance; frame-field object and values unchanged. |
+| `encode_hevc` RGB round trip | Original moving RGB clip, 12 frames, tensor height 192/width 256, 25 fps, 4:4:4 10-bit, constant-QP rate control with QP `0`, BT.709/legal or BT.601/full; NVENC encode followed by NVDEC decode and RGB conversion. | RGB absolute error `0.025`, `rtol=0` for these settings. |
+| `encode_hevc_pictures` input | Independently compose YCbCr expansion, crop/area reduction and one encoder-format conversion: three 384x512 Rec.2020/PQ BT.2020/full pictures, 8/10-bit, left/center siting, x2 to 192x256 P010 10-bit BT.709/legal/left. | Submitted encoder codes exact. |
+| `TemporalCompression.apply` | Compare with uncompressed GT/LQ after crop and resize: 512x384/6 fps 4:4:4 10-bit source, three frames, GT crop `384`, x2 LQ `192`, constant-QP rate control with QP `0`, seed `17`, augmentation. | GT exact; LQ mean squared error against the uncompressed LQ is below `1e-4`. |
+| Temporal source color, `lq_resize=rgb`/`ycbcr` | Independently compose encoder input in source Rec.2020/PQ and decode the same encoded bytes into requested Rec.709/Rec.709 or ACES linear output. Check training, clip evaluation and whole-video evaluation, uncropped or crop `384`; YCbCr uses its own crop/area/format conversion reference. | Encoder codes exact; GT/LQ absolute error `1e-6`, `rtol=0`. |
+| `decode_hevc` | Independently software-decode a libx265 12-frame 194x146 stream, 25 fps, 4:2:0 8-bit, BT.709/legal/left, GOP `10`, QP `24`, no B frames. Compare each displayed integer plane. | Absolute error `1` code value, `rtol=0`; display order and color exact. |
+| `motion_vectors`, `residuals` | Fields match the native NVDEC analysis output exactly. For a 12-frame 192x256 picture moving right by four pixels, GOP `12`, QP `20`, ROI `y=40:100,x=48:140`, backward motion has median x `-4`. Residual reference uses libx265 4:2:0 8-bit frames and one-channel float32 fields. | Native fields exact; motion median x absolute error `1` pixel, `rtol=0`, median absolute y at most `1` pixel. |
+
 ## Evaluation and inference weights
 
 `measure(index, reference, candidate)` measures RGB float32 GPU Frames using
@@ -1119,6 +1366,35 @@ dtype conversion yourself. `FrameMetrics`, `MaterialMetrics` and
 `EvaluationMetrics` preserve per-frame results and aggregate by frame count;
 `json_metric` represents positive infinity as `"Infinity"` for strict JSON and
 rejects NaN/negative infinity.
+
+**Metric references and conditions.** PSNR uses all RGB samples over the full
+image: `MSE = sum((reference-candidate)^2)/(height*width*3)` and
+`PSNR = 10*log10(1/MSE)`. Identical finite images give positive infinity.
+The direct `pixtreme.metrics.psnr` call returns the same score as `measure`.
+Independent NumPy float64 MSE comparisons and an ACES linear 16x16 image with
+values `-0.2` to `1.8` shifted by `0.1` (PSNR `20` dB) use absolute error
+`1e-4` dB, including negative and above-one values without additional clipping.
+
+SSIM uses `pixtreme.metrics.ssim` with a normalized 11x11 Gaussian window,
+sigma `1.5`, weighted population variance/covariance, `C1=(0.01*1.0)^2` and
+`C2=(0.03*1.0)^2`. Each RGB channel is evaluated independently; channel means
+are spatially averaged over valid window centers, excluding the five-pixel
+border on each side. Scalar SSIM applies no padded boundary windows. The
+calculation is float32, retains the input color and scene values, and always
+uses declared `data_range=1.0`. Direct public-API comparisons are exact in the
+same-call case; repeated integration checks and identical-image SSIM `1` use
+scalar tolerance. These conditions describe scalar `ssim` used by `measure`.
+
+Aggregation checks use two frames with PSNR `[10,30]`, SSIM `[0.1,0.3]` and
+three with PSNR `[30,60,90]`, SSIM `[0.3,0.6,0.9]`: PSNR sum `220`, overall
+mean `44`, SSIM sum `2.2`, mean `0.44`. Each frame has one vote; CPU integer-valued
+PSNR sums/means are exact, floating SSIM sums/means use scalar tolerance.
+
+For `rgb_frame`, RGB input values are exact. A 16x16 Rec.709/sRGB RGB ramp
+from `0.1` to `0.9` converted to BT.709 YCbCr and back matches its original RGB
+with `atol=rtol=2e-6`. `frame_from_tensor` copies contiguous/noncontiguous
+`(3,16,20)` float32 tensors from `-0.25` to `1.5`, in Rec.709/sRGB or ACES
+linear, exactly, including tensors requiring gradients.
 
 Use `frame_from_tensor(values, color)` from `pixtreme.train.common` to pass a
 network output to the common metrics. `values` must be a CUDA `torch.float32`
@@ -1170,6 +1446,24 @@ model="vmaf_v0.6.1")` returns `VmafMetrics` using pixtreme's VMAF implementation
 (minimum dimensions 33 pixels). `write_evaluation(path, result)` atomically writes
 a complete strict-JSON report.
 
+VMAF accepts matching RGB float32 GPU Frames, width and height at least `33`,
+in strictly increasing frame order with paired reference/candidate times.
+The public API converts both inputs to Rec.709 primaries and the Rec.709 camera
+OETF without tone mapping. It forms single-channel 10-bit luma codes from
+`Y'=0.2126*R'+0.7152*G'+0.0722*B'` using
+`floor(64+876*Y'+0.5)` saturated to `[0,1023]`, retaining nominal-range
+overshoot within that storage range. This luma grid is the metric's pixel
+representation; callers supply RGB Frames. Scores are returned in input order,
+including the final frame, as CPU float64 values. The material sum and arithmetic
+frame mean use every score once. `metric_input`, model and correspondence are
+recorded with the result.
+
+The API default is `vmaf_v0.6.1`. The existing reference comparison explicitly
+selects `vmaf_v0.6.1neg` for two 48x48 Rec.709/sRGB pairs and compares every
+score, sum and mean with a direct `pixtreme.metrics.vmaf` call using that same
+model and inputs, with scalar tolerance. Compare results with matching model,
+RGB color, luma quantization, dimensions and frame correspondence.
+
 The runner passes `context` to `TrainingStep.evaluate(datasets, output, *, context)`.
 Direct calls must supply mappings `networks` (configuration by network name),
 `weights` (checkpoint/version descriptions by network name) and `datasets`
@@ -1177,6 +1471,13 @@ Direct calls must supply mappings `networks` (configuration by network name),
 `completed_updates` identify a training call. Overrides must accept this keyword
 and record equivalent provenance. Standard evaluation prefers EMA when present,
 runs in float32, and restores the network's previous training mode.
+
+Standard evaluation reference checks use 16/24-pixel EXR images, ACES linear
+GT containing `1.4`/`-0.2`, fixed predictions such as `1.2`, both clipping
+policies, and the selected raw or EMA weights. They compare with direct public
+PSNR/SSIM calls using scalar tolerance; analytical raw/EMA PSNR differences
+use absolute error `1e-4` dB. Float32 evaluation is checked even inside an outer
+bf16 autocast context, with the network's training mode restored afterward.
 
 `load_network(checkpoint, name="main", *, ema=True, device="cpu")` restores a
 named network in eval mode, preferring EMA and falling back to training weights
@@ -1256,6 +1557,54 @@ set to available memory. The trainer owns both preprocessing and the callable
 `infer_low_precision(network, sample, scales)`; calibration does not build a
 TensorRT engine.
 
+**Weight and calibration references.** CPU `load_network` checks use a registered
+scalar Scale network in a version 2 checkpoint: the selected raw/EMA weight and
+its analytical float32 output are exact, including fallback when EMA is absent.
+CPU export checks read safetensors through a separate reader and compare a
+known conversion, `gain = selected_weight * 2`, exactly. Omitting header metadata
+also preserves the bytes produced by the metadata-free safetensors writer.
+The caller provides the mathematical reference for other transforms.
+
+GPU calibration references use the measured GPU reference environment.
+The scale reference independently takes the absolute maximum of module inputs
+across the representative samples, or of the selected weight tensor. Each
+saved scale is `float32(max(absolute_maximum / maximum, 2**-126))`, where
+`maximum` is `127` for int8 and `448` for fp8 e4m3fn. The float32 smallest-normal
+floor is this module's convention. The two-material Scale-network check uses
+`(3,16,16)` materials with LQ values `-2`/`1.5` and `GT=LQ*0.6`. Its nonzero
+input and weight scales use scalar tolerance; saved float32 weights are exact.
+Signed constant-input cases use `[-3.25, 0.5]` and weight `-0.75`, and all-zero
+cases use zero inputs and weights, for both precisions. In these cases, saved
+scalar float32 scales of shape `(1,)` match the reference after float32 rounding
+with absolute and relative tolerance `0`. All-zero inputs and all-zero weights
+both produce exactly `1.1754943508222875e-38`.
+
+The calibration quality reference uses three RGB `16 x 16` float32 ramps
+spanning `-1.5` to `1.74609375`, a known Scale-network weight `0.7`, and
+`GT = 0.6 * LQ + 0.05`, with Rec.709 primaries, sRGB transfer, `data_range=1`,
+and `value_clipping=codec_only`. Two samples belong to one material and the
+third to another. Independently prepared outputs use float32 multiplication
+for the reference and input/weight quantization followed by multiplication for
+the candidate. The INT8 comparison helper rounds to nearest, ties to even, and
+clips to `[-127, 127]` before rescaling. TensorRT's
+[general INT8 formula](https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-schemes.html)
+uses `[-128, 127]`. The FP8 comparison rounds through `torch.float8_e4m3fn` and
+rescales; all scaled inputs and weights are within `[-448, 448]`.
+
+For each known output, PSNR is compared with `-10 * log10(MSE)` computed from
+float64 sample differences, with absolute tolerance `1e-5` dB and relative
+tolerance `0`. SSIM is compared with a direct `pixtreme.metrics.ssim` call on
+the same known output, with absolute tolerance `1e-6` and relative tolerance
+`0`. These tolerances apply to each frame and each material/overall mean;
+sums allow the frame count times the respective tolerance. The checks cover
+both precisions and frame-weighted aggregation across the two materials.
+Maximum measured PSNR error was `1.48e-6` dB and SSIM error was `0`; the bounds
+allow float32 metric arithmetic rounding. These bounds describe the accuracy
+of recorded metrics for the known outputs. Comparisons record the matched
+material, weights, times and precision. These checks establish no shared bound
+on quality loss across models. Reused preprocessing buffers are checked against
+the prepared inputs `[2,1]` so each material retains its own values.
+
 ## Checkpoints, interruption and compatibility
 
 Checkpoints use format `version: 2`, containing completed updates, network and EMA
@@ -1317,6 +1666,46 @@ selection and preprocessing random choices. Bitwise identity of model updates
 across GPUs, library versions or arithmetic modes is not promised. Codecs can
 also depend on hardware/driver behavior; compare numerical outputs under matched
 conditions and a tolerance suitable for the operation.
+
+**Reproduction references.** `sample_generator(seed, number)` is compared with
+the same NumPy `default_rng`/`SeedSequence` implementation (PCG64) in another
+process for `(seed,number)=(17,35)`, using 32 integer draws. A separate
+same-process non-aliasing check compares 16-draw sequences for the pairs
+`(2**32,0)`, `(0,1)`, `(1,2**32)` and `(1,0)`, requiring each pair's sequence
+to differ from the others. These checks use matching NumPy and bit-generator
+implementations. `NumberedSampler(size=5, start=21, seed=83)`
+is compared with consecutive draws from an independent same-seed CPU
+`torch.Generator` using `torch.randint`; after 35 draws, restoring state
+reproduces 15 more draws exactly. `EndlessSampler(size=3, seed=17)` checks
+50 such draws and 50 after restoring state. A separate size `1` check requires
+all 20 draws to be zero. These references require the same torch version.
+
+`rng_state`/`restore_rng_state` compare the next Python, NumPy, torch CPU,
+optional CUDA and named-generator draws with those immediately after the
+saved snapshot, including cached Gaussian state, exactly on the same versions
+and devices. A CPU checkpoint payload with float32 weights `[0.25,0.75]`
+is compared after loading with float32 tolerance; failed publication preserves
+the previous file bytes exactly.
+
+For matched-environment small-network image/video runs and CPU custom data,
+resume is compared with an uninterrupted run: network, optimizer, scheduler,
+EMA/model state, data state, next RNG draws and consumed sample order are exact
+(tensor `atol=rtol=0`). Image supply with one/two processes, prefetch `0`/`2`
+and batch `2` compares float32 pixel bits and metadata exactly with sequential
+GPU reads, including sample numbers beyond `2**32`, for identity/JPEG pipelines
+with augmentation. Separate bulk/single-read comparisons cover variable
+geometry, color and noise choices; small-image training compares exact
+step/RNG/data state across prefetch `0`/`2`, sample threads `1`/`3` and resume.
+The CPU mutable-data check requests three processes and checks one supply
+owner per training call and exact step/RNG/data continuation after resuming.
+Custom complete-batch delivery checks use batch sizes `1`/`3` without a second
+collation. A separate resume check uses batch size `3`, prefetch `0`/`2` and
+three sample threads, resumes from two completed updates and compares the
+step/RNG/data continuation exactly. Supply-timeout resume uses the corresponding
+fault-free run as its reference and checks the same exact step/data/RNG
+continuation. These checks
+separate random-choice reproduction from the cross-environment numerical limits
+described above.
 
 The first SIGINT/SIGTERM stops new batch production, finishes an in-progress
 update, and saves the last completed state. No checkpoint is written before the
@@ -1414,8 +1803,13 @@ stream = torch.cuda.current_stream()
 gpu_tensor = tensor.to("cuda")
 gpu_tensor.record_stream(stream)
 frame = from_tensor(
-    gpu_tensor, layout="CHW", colorspace="Rec.709", gamma="Rec.709",
-    channels="RGB", copy=True, stream=stream,
+    gpu_tensor,
+    layout="CHW",
+    colorspace="Rec.709",
+    gamma="Rec.709",
+    channels="RGB",
+    copy=True,
+    stream=stream,
 )
 rgb = rgb_frame(frame)
 ```
