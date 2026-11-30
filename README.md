@@ -1234,11 +1234,10 @@ their primaries, transfer and range. A container's YCbCr matrix does not apply
 to GBR pictures. When neither the picture nor the container declares range,
 GBR uses full range. Source RGB is converted to the configured training and
 evaluation `colorspace` and `gamma` after decoding.
-When only the container declares Identity, NVDEC uses that declaration as a
-fallback and keeps any known bitstream matrix. The software decoder in
-`pixtreme-transport-ffmpeg` 0.10.1 rejects container-only Identity with
-`UNSUPPORTED_COLOUR` and the material path, so such H.264 4:4:4 sources, which
-NVDEC does not decode, cannot be read yet.
+When only the container declares Identity, both decoders use that declaration
+as a fallback and keep any known bitstream matrix, so 4:4:4 sources that NVDEC
+does not decode, such as H.264 High 4:4:4, are read as RGB by the software
+decoder.
 
 The `pixtreme.train.common.video` logger emits an `INFO` record per material
 with its path, selected decoder (`nvdec` or `ffmpeg`) and CPU stages. Enable
