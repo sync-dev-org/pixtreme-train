@@ -1001,6 +1001,10 @@ New JSON indexes use version 3. Packets have explicit zero-based decode-order
 `packet_index` values; display frames refer to those values. They contain
 transport timestamps (unknown packet PTS, DTS or duration remains unknown), codec
 configuration, dimensions, pixel format and container colour declarations.
+Only containers declaring Identity add `container_matrix_coefficients: 0` to
+the stream metadata, distinguishing Identity from an absent matrix without
+adding a pixtreme matrix token. Other sources retain their existing saved JSON
+and fingerprints; the index version remains 3.
 Packets and configuration retain their native framing. Length-prefixed
 H.264/HEVC payloads are converted to Annex B only when submitted to NVDEC.
 No file offsets or container format names are stored. Python `VideoFrame.position`
@@ -1018,6 +1022,11 @@ destination to `build`, or use video paths with `index_paths`. Passing an old
 JSON file directly in `paths` reports its unsupported format. CPU inspection
 checks every display picture's colour and interlace; HEVC checks its VUI and
 picture-timing declarations, distinguishing undeclared colour from decoder defaults.
+H.273 matrix 0 (Identity) declares RGB stored as G, B and R planes, without a
+YCbCr matrix. These 4:4:4 videos are accepted. The bitstream's known matrix
+takes precedence over the container; otherwise the container's matrix applies.
+When the effective matrix is 0, subsampled or monochrome video is rejected
+during indexing with the source path and reason.
 For containers without packet PTS, known DTS supplies display times only after
 CPU inspection proves that the entire picture sequence preserves decode order;
 the frame's `pts_source="dts"` records this interpretation, while packet PTS
@@ -1220,6 +1229,17 @@ declarations are preserved. Index persistence, clip selection and resume checks
 work identically for both paths. Temporal compression still encodes with NVENC
 and decodes LQ with NVDEC, including when the source uses software decoding.
 
+Identity-matrix sources use GBR PixelBuffers on either decoder path, preserving
+their primaries, transfer and range. A container's YCbCr matrix does not apply
+to GBR pictures. When neither the picture nor the container declares range,
+GBR uses full range. Source RGB is converted to the configured training and
+evaluation `colorspace` and `gamma` after decoding.
+When only the container declares Identity, NVDEC uses that declaration as a
+fallback and keeps any known bitstream matrix. The software decoder in
+`pixtreme-transport-ffmpeg` 0.10.1 rejects container-only Identity with
+`UNSUPPORTED_COLOUR` and the material path, so such H.264 4:4:4 sources, which
+NVDEC does not decode, cannot be read yet.
+
 The `pixtreme.train.common.video` logger emits an `INFO` record per material
 with its path, selected decoder (`nvdec` or `ffmpeg`) and CPU stages. Enable
 that logger to inspect the selection. Unsupported software formats, such as
@@ -1339,6 +1359,7 @@ listed in the installation table.
 | `VideoIndex.build`, seek | libx265 MOV, 12 frames at 6 fps, 256x192, 4:4:4 10-bit, GOP `4`, two B frames: display timestamps `i/6`, seek frame `6` to GOP start `4`, frame `3` to `0`; save/load preserves the index. | Frame order, rational timestamps, seeks and JSON exact. |
 | `ClipSampler` | One 12-frame/6 fps source, range `[1/2,2)`, stride `2`, GOP-aligned start, seed `34`: selection `[4,6,8]`, times `[2/3,1,4/3]`. Same-seed selections repeat. With two sources and six-frame clips over 300 draws, scene-cut probabilities `0`/`1` give `0`/`300` clips containing cuts; probability `0.35`, seed `812`, gives more than `70` and fewer than `140`. | Discrete selections/times exact. The count interval is a fixed-seed smoke check. |
 | NVDEC RGB source reading | Software-decoded 4:4:4 10-bit YUV plus independently applied BT.709 legal-range matrix/transfer, 256x192 source, B-frame seek, Rec.709 encoded or linear output; x2 LQ is the source RGB's area average. | RGB absolute error `5e-5`, `rtol=0`. |
+| Identity-matrix RGB source reading | Lossless H.264 High 4:4:4 and HEVC RExt, 8/10-bit, 256x192, six frames; original RGB codes, independent inverse transfer and the public CPU primaries matrix, in Rec.709 or linear Rec.2020. Check indexed clips, x2 area-reduced LQ and whole-video evaluation. Unsignalled GBR range is also checked with real 8/10/12-bit GPU PixelBuffers. | RGB absolute error `2e-6`, `rtol=0`; reference lossless decode code values exact. |
 | `read_pictures` ownership | Eight 256x192 10-bit pictures, source display order/color/PTS; compare saved RGB conversions before and after another read and reader close. | Values and correspondence exact. |
 | Software source decode | Independent FFmpeg decode of ProRes 4:2:2 10-bit and 4:4:4 12-bit, 512x384, 6 fps with a five-second PTS offset, compared with uploaded GPU integer planes. | Code values and rational PTS exact. |
 | `VideoDataset` | Same numbered sample (`5`), three frames, x2, augmentation on/off; known coordinate pictures also check common crop `16` across mixed source dimensions and scenes. | Replay pixels/metadata exact; independent coordinate RGB absolute error `5e-5`, `rtol=0`. |
