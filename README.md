@@ -632,6 +632,59 @@ Training requires one crop marker in each branch; `patch_size` is the final GT
 size, and crop/augmentation preserve correspondence with LQ. Random choices are
 derived from the seed and global sample number, including with process and thread prefetch.
 
+`compression_artifacts` keeps its JPEG behavior when `codec` is omitted or null.
+JPEG quality defaults to `75`; explicit quality and explicit quantization tables
+are mutually exclusive. JPEG accepts block sizes `4`, `8`, and `16`, with omission
+or null selecting `8`. Sizes `4` and `16` require tables. To select several sizes,
+use `block_size: {choices: [4, 8]}` and
+`quantization_tables: {choices: [<two 4x4 tables>, <two 8x8 tables>]}`, replacing
+the placeholders with positive finite numeric arrays of shape `(2,N,N)`.
+The pipeline first draws the block size, then draws a table pair only from
+candidates matching that size. Every block-size candidate needs at least one
+matching pair. A null table candidate selects the standard tables for size `8`.
+
+Since pixtreme `2.36.0`, the same step also accepts these intra-like simulation
+controls. Numeric values support fixed values, inclusive ranges, and explicit
+choices; codec and boolean values support fixed values and candidates.
+
+| Key | Default | Accepted values and conditions |
+| --- | --- | --- |
+| `codec` | null (JPEG) | `h264` or `hevc`; requires `qp` |
+| `qp` | null | Integer `0`–`51`; required for either codec, null for JPEG |
+| `chroma_qp_offset` | `0` | Integer `-12`–`12`; zero for JPEG |
+| `aq_strength` | `0` | Finite nonnegative spatial QP adjustment strength; zero for JPEG |
+| `adaptive_block_size` | `true` | Boolean; ignored for JPEG |
+| `deblocking` | `true` | Boolean; ignored for JPEG |
+| `deblocking_alpha_offset` | `0` | Integer `-6`–`6` in div2 units; H.264 only |
+| `deblocking_beta_offset` | `0` | Integer `-6`–`6` in div2 units; H.264 or HEVC |
+| `deblocking_tc_offset` | `0` | Integer `-6`–`6` in div2 units; HEVC only |
+
+For either codec, omit `quality` and `quantization_tables` or set them to null.
+With adaptive block sizes, omit `block_size` or set it to null. With
+`adaptive_block_size: false`, omission selects `8`; H.264 accepts `4`/`8`, and
+HEVC accepts `4`/`8`/`16`/`32`. Offsets unsupported by the selected codec must
+be zero. For JPEG, QP must be null and all codec offsets and AQ strength must
+be zero. Validation checks every selectable combination before training, so
+mixing both codecs requires zero alpha and tC offsets. For example, insert this
+YAML step into `lq.steps`:
+
+```text
+- compression_artifacts:
+    codec: [h264, hevc]
+    qp: [18, 42]
+    chroma_qp_offset: [-3, 3]
+    aq_strength: [0.0, 1.0]
+    adaptive_block_size: true
+    deblocking: [false, true]
+    deblocking_beta_offset: [-2, 2]
+```
+
+These settings simulate I-frame-like quantization, spatial QP adjustment,
+transform-size selection and deblocking. They do not encode files or reproduce
+an encoder's decoded pictures; intra prediction and integer codec transforms
+are absent. The operation itself uses no randomness; the pipeline selects its
+values reproducibly once per sample or clip.
+
 `value_clipping` is a **data** key, default `codec_only`: preserve negative and
 above-one scene values except at codec boundaries. `color_and_metrics` also clips
 after color steps and clips prediction/reference during standard evaluation.
@@ -763,6 +816,12 @@ on 17x23 RGB values from `-0.3` to `1.7`, quality `83`, depths `8`/`10`/`16`,
 with 4:4:4 BT.601/full or 4:2:0 BT.709/legal. Custom all-one quantization tables
 for block sizes `4`/`8`/`16` use a separate 17x23 ramp from `-0.1` to `1.4`
 and depth selected from `[8,10,16]` with seed `7`, with the same tolerance.
+H.264 and HEVC comparisons use 17x23 float32 RGB from `-0.2` to `1.2`, QP `37`,
+chroma offset `-3`, AQ strength `0.7`, beta offset `2` and alpha/tC offset `1`
+for the applicable codec, with deblocking enabled. Both adaptive sizes and fixed
+sizes (`8` for H.264, `32` for HEVC) match direct pixtreme calls with absolute
+tolerance `2e-6` and zero relative tolerance. Separate sampled-control comparisons
+use seeds `2`, `7`, and `19` and verify the same choices for every frame in a clip.
 The original input is unchanged. Noise steps compare
 `input + pixtreme.generate.<operation>(...) - 0.5`, with the same
 `atol=rtol=2e-6`: 16x24 RGB from `-0.3` to `1.7`, seed `2**32-1`,
