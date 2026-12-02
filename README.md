@@ -227,7 +227,11 @@ packages.
 `step.initial_weights: /path/to/weights.pt` passes a path to
 `adapter.initialize(network, path)` through `DefaultStep.initialize`, only for
 a fresh run. The image adapter reads a tensor state dict; custom adapters own
-their file formats and validate records before applying weights. EMA and the
+their file formats and validate records before applying weights. Inference and
+evaluation operations call `adapter.load_weights(network, path)`, whose default
+delegates to `initialize` for the same reading and validation. Override
+`load_weights` when an operation needs different validation or application;
+existing adapters that only override `initialize` keep their behavior. EMA and the
 schedule-free average start from the initialized network. Resume uses only the
 checkpoint, even when the original file has been removed. Optional adapter
 `state_dict`/`load_state_dict` hooks keep records in the step's `model` extension;
@@ -813,10 +817,14 @@ operation:
 This example uses the built-in image adapter's PyTorch tensor state dictionary
 reader. For exported `weights.safetensors`, a BasicSR `.pth`, or another
 model-specific format, select the training repository's model adapter. Its
-existing `initialize(network, path)` hook reads and validates the file before
-applying weights; it owns tensor-key conversion and inference-record checks.
+`load_weights(network, path)` hook reads and validates the file before applying
+weights; it owns tensor-key conversion and inference-record checks. The default
+delegates to `initialize(network, path)`, which reads starting weights for fresh
+training runs. Override `load_weights` to distinguish operation inputs from
+training starting weights while retaining existing `initialize` implementations.
 The operation does not read `manifest.json` to infer configuration and does not
-reverse `transform` automatically. After initialization, the adapter's existing
+reverse `transform` automatically. The operation calls `load_weights` once per
+weight input. After loading, the adapter's existing
 `state_dict`/`load_state_dict` hooks carry its records to fresh adapters for each
 material; transient prediction state stays within one material.
 
@@ -1060,7 +1068,7 @@ can remove their old command after verifying the equivalent registered operation
 
 ### Python module paths
 
-The training library keeps its 70 names at `pixtreme.train.common`. Import
+The training library keeps its public names at `pixtreme.train.common`. Import
 `export_weights`, `calibrate`, and `write_evaluation` from that root in application
 code. Their implementation modules are now
 `pixtreme.train.common.artifacts.export`,
@@ -1762,7 +1770,7 @@ Numeric settings accept a scalar, an inclusive range (`[min, max]` or
 | `rate_control` | `cbr`, `vbr`, or `constqp`; default `cbr`. |
 | `bitrate`, `max_bitrate`, `qp` | `500000` bit/s, selected bitrate, `24`; QP is used for constant-QP control. Every selected maximum bitrate must cover every bitrate candidate. |
 | `references` | `null`: encoder default; otherwise an integer from `1` to `7`, selecting the forward reference count (NVENC `num_ref_l0`, corresponding to x265's `ref`). |
-| `vbv_buffer_size` | `null`: encoder default; otherwise an integer from `1` to `4294967295` bits, corresponding to FFmpeg's `-bufsize`. VBV initial delay stays at the encoder default. |
+| `vbv_buffer_size` | `null`: encoder default; otherwise `1` to `4294967295` bits (fixed, range, or choices), or this package's `{bitrate_factor: x}` form: `round(selected bitrate * x)` bits per clip. The finite positive factor gives a buffer of `x` seconds at that bitrate. VBV initial delay stays at the encoder default. |
 | `subsampling`, `bit_depth` | `4:2:0` and `8`; also `4:2:2`/`4:4:4` and `10` where both GPU codecs support them. Use `choices` for disjoint bit depths. |
 | `matrix`, `range` | `BT.709`, `legal`; matrices also accept `BT.601`/`BT.2020`, ranges also accept `full`. |
 | `frame_rate` | `null`: source average display rate divided by `frame_step`; a positive rational such as `"30000/1001"` overrides it. For one-frame sources, the rate is the reciprocal of the frame's packet duration in seconds, divided by `frame_step`. A missing or nonpositive duration requires an explicit rate. |
@@ -1794,16 +1802,26 @@ add this mapping inside the video data entry:
 ```yaml
 temporal_compression:
   rate_control: cbr
-  bitrate: 500000
+  bitrate: [300000, 700000]
+  max_bitrate: null
   references: 1
-  vbv_buffer_size: 1000000
+  vbv_buffer_size: {bitrate_factor: 2}
   b_frames: 0
 ```
 
-`vbv_buffer_size` is a fixed number of bits, not a multiplier of the selected
-bitrate. If bitrate varies per clip, choose the buffer independently; this example
-has a two-second buffer only at 500000 bit/s. NVENC and x265 need not produce the
-same pixels or bitstream with similar controls.
+The `bitrate_factor` mapping is this package's configuration form. In this
+example, every clip uses `max_bitrate == bitrate` and a two-second VBV buffer,
+`round(bitrate * 2)` bits, using Python's `round` (ties to even). A plain integer
+still specifies a fixed bit count; ranges and choices still select it independently.
+The factor must be a finite positive number, with no other keys in its mapping.
+Configuration validation rejects factors whose rounded product with either the
+smallest or largest possible bitrate falls outside `1..4294967295` bits; it
+does not clamp the result. This form consumes no random draw and also works
+with `constqp`, without changing the rate control mode. Encoder settings and
+sample `compression` records contain the resolved integer; saved experiment
+settings and evaluation conditions retain the factor mapping. Whole-video
+evaluation selects it once per compressed stream. NVENC and x265 need not
+produce the same pixels or bitstream with similar controls.
 
 Motion vectors are displacement fields; geometric
 transforms adjust their direction and magnitude. Frame type codes are B=`0`,
@@ -2096,6 +2114,76 @@ Direct calls must supply mappings `networks` (configuration by network name),
 and record equivalent provenance. Standard evaluation prefers EMA when present,
 runs in float32, and restores the network's previous training mode.
 
+### Model comparisons and data diagnostics
+
+`ModelAdapter.evaluation_predictions(network, sample, diagnostics)` returns
+`(prediction, variants)`: the normal prediction and a mapping from comparison
+names to predictions with the same batch/time layout as `sample['gt']`.
+The default calls `predict` once and returns no comparisons. A model override
+owns the state transitions for all predictions in that one call. Adding
+comparisons must preserve every normal prediction tensor and its frame order.
+Training updates and inference continue to call `predict`.
+
+`ModelAdapter.create_evaluation_diagnostics()` returns an optional
+`EvaluationDiagnostics` object; the default returns `None`. Import these ports
+from `pixtreme.train.common`. At each evaluation, the framework creates this
+object once per named dataset using the dataset's first adapter, and passes
+the same object to every `evaluation_predictions` call for that dataset. Video
+streams get a fresh adapter per material to reset prediction state; their
+diagnostics object survives across materials and deliveries. The framework
+calls only `diagnostics.result()` once after the dataset finishes. The model
+defines its own observation methods and aggregation, such as a count or a
+quantile. Diagnostics must keep observations separate from material prediction
+state, and each later training evaluation starts with a fresh object.
+
+```python
+from pixtreme.train.common import EvaluationDiagnostics, ModelAdapter
+
+
+class ResidualDiagnostics:
+    def __init__(self):
+        self.count = 0
+        self.total = 0.0
+
+    def observe(self, prediction, comparison):
+        error = (prediction - comparison).abs()
+        self.count += error.numel()
+        self.total += error.double().sum().item()
+
+    def result(self):
+        return {"mean_absolute_difference": self.total / self.count}
+
+
+class Model(ModelAdapter):
+    def predict(self, network, sample):
+        return network(sample["lq"])
+
+    def create_evaluation_diagnostics(self) -> EvaluationDiagnostics:
+        return ResidualDiagnostics()
+
+    def evaluation_predictions(self, network, sample, diagnostics):
+        prediction = self.predict(network, sample)
+        comparison = prediction.clamp(0, 1)
+        diagnostics.observe(prediction, comparison)
+        return prediction, {"clamped": comparison}
+```
+
+Both training evaluation (`training.jsonl` and `evaluation_XXXXXXXX.json`) and
+the evaluation operation record comparisons at `variants.<name>`, with frame
+measurements, material sums/means, and totals weighted by frame count. They use
+the normal prediction's GT, frame correspondence, region, clipping and metrics;
+each comparison's `conditions.variant` identifies its name. Operation
+interpolations remain separate under `baselines`. A dataset's `diagnostics`
+mapping holds the model's final values and does not appear in material details.
+Absent comparisons or diagnostics add no corresponding report field.
+
+Comparison names and diagnostic keys must be nonempty strings. Every sample
+in one dataset must return the same comparison names, including across
+materials. Diagnostic values must be finite numbers; a comparison's perfect
+PSNR retains the metric representation `"Infinity"`. Invalid output reports
+the adapter, dataset and offending name, and publishes no successful partial
+evaluation.
+
 Standard evaluation reference checks use 16/24-pixel EXR images, ACES linear
 GT containing `1.4`/`-0.2`, fixed predictions such as `1.2`, both clipping
 policies, and the selected raw or EMA weights. They compare with direct public
@@ -2282,7 +2370,8 @@ The following helpers are also public for custom training steps:
 pixtreme-train train config.yaml --output runs/continued --resume runs/first/checkpoint_00000500.pt
 ```
 
-Resume permits changes to `train.iterations` (must exceed completed updates),
+Resume permits changes to `train.iterations` (must exceed completed updates;
+must remain unchanged when any scheduler selects `warmup_cosine`),
 `train.device`, `train.sample_threads`, `train.supply_processes`, `train.supply_timeout`, `train.channels_last`,
 `train.cudnn_benchmark`, `train.compile`, and `notes`. Other settings must match the
 saved configuration, including data sources, degradation, color, batch size and
@@ -2294,6 +2383,26 @@ clipping). The gradient bound must match when resuming. Network execution option
 may change on resume in either direction without converting checkpoint weights.
 Model steps may further restrict resumption. The next sample follows the last completed
 update; unused prefetched samples are regenerated.
+
+`warmup_cosine` depends on the total update count, so increasing or decreasing
+`train.iterations` changes the learning rate schedule and is rejected before
+network construction or state restoration. Resume with the saved
+`train.iterations`, or pass learned weights through `step.initial_weights` to
+start a new run. Runs without a scheduler and registered schedulers that do not
+use the total update count can still extend `train.iterations` on resume.
+
+With `step.type: default`, resume constructs the adapter selected by the
+requested `step.model` and calls `check_resume_file(self, path: Path) -> None`
+after the step class's file check, before reading the common checkpoint format,
+initializing CUDA or constructing networks. Adapter construction and this check
+must not allocate training resources. The default method does nothing; an
+adapter can raise `ValueError` naming its unsupported model file, reason and how
+to continue. Python preserves that error and the command reports it with exit
+code `2`. Use this check only to identify model-specific old formats and give
+guidance: the common version and required records, configuration matching and
+saved model records (`check_checkpoint`) retain their existing checks. Custom
+steps keep their own class-level file check. Fresh training, network extraction
+and `validate_config` do not call the adapter's file check.
 
 Version 2 also records `supply_rng`, the Python, NumPy, torch and CUDA RNG
 snapshot attached to the last completed supply batch. A checkpoint without this
