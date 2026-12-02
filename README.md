@@ -29,7 +29,11 @@ The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
 `pixtreme-transport-nvenc>=0.16.0`, `pixtreme-transport-video>=0.2.0`,
 `pydantic>=2.9`, `PyYAML>=6`, and
 `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=2.7.0`, and the
-`webui` extra adds `fastapi>=0.115` and `uvicorn>=0.30`.
+`server` extra adds `fastapi>=0.115` and `uvicorn>=0.30`. From tensoracle 2.9,
+importing tensoracle loads a TensorRT runtime first, so weight export and
+calibration need either a host TensorRT runtime (`libnvinfer.so.11`) or the
+`tensoracle[tensorrt]` extra in the environment; without either, export stops
+with tensoracle's `ImportError` naming both causes.
 
 | Operation | Execution conditions |
 | --- | --- |
@@ -130,7 +134,11 @@ train:
   supply_processes: 1
 ```
 
+Start the server in another terminal, then submit the learning job:
+
 ```console
+pixtreme-train serve --workdir runs/server --import my_trainer
+# In the client terminal:
 pixtreme-train train config.yaml --output runs/first
 ```
 
@@ -155,10 +163,62 @@ returns a new mapping with defaults. `write_yaml(path, mapping)` saves it.
 
 The default step is `{type: default}`: one network named `main`, one optimizer,
 and at least one weighted supervised loss. Built-in losses are `l1`, `mse`, and
-`charbonnier`; optimizers are `adam`, `adamw`, and `sgd`. Their remaining keys are
+`charbonnier`; optimizers are `adam`, `adamw`, `sgd`, and `schedulefree_adamw`. Their remaining keys are
 passed to the selected component. `schedulers.<optimizer-name>` can select
 `{type: warmup_cosine, warmup: 100, minimum: 0.0}`; the runner supplies the total
 iteration count. `ema: {decay: 0.999}` enables averaged evaluation weights.
+
+`schedulefree_adamw` uses the installed `schedulefree.AdamWScheduleFree`;
+options such as `lr`, `betas`, and `warmup_steps` pass to that class. It maintains
+a training point and a separate schedule-free average. Evaluation and saving
+convert a copy of the network and optimizer together, so they leave the next
+training update unchanged. EMA may be enabled at the same time. Checkpoints
+retain version 2: `step.ema` holds EMA when configured, or the schedule-free
+average otherwise. The optimizer state retains the information needed to
+recover the other average.
+
+Single-network models can keep `DefaultStep` and register a model adapter:
+
+```python
+from pixtreme.train.common import register
+from pixtreme.train.common.core import ModelAdapter
+
+@register("model", "my-model")
+class MyModel(ModelAdapter):
+    def predict(self, network, sample):
+        return network(sample["lq"], condition=sample["condition"])
+```
+
+Select it with `step: {type: default, model: {type: my-model}}`. The adapter
+receives batched sample fields on the network device; floating tensors are
+float32 and integer/bool fields keep their dtype. Its prediction has the batch
+and optional time dimensions of `sample["gt"]`. The adapter controls temporal
+state and reset conditions. `DefaultStep` keeps the losses, backward pass,
+gradient checks, optimizer, scheduler and averaging. Omitting `step.model`
+selects the image adapter, which calls `network(sample["lq"])` once.
+Evaluation uses a separate adapter for each material stream, shares its state
+across deliveries, and measures every frame with the same common metrics.
+Operations can select the same adapter with
+`core.create_model_adapter(config["step"].get("model"))` and call `predict`.
+
+`step.initial_weights: /path/to/weights.pt` passes a path to
+`adapter.initialize(network, path)` through `DefaultStep.initialize`, only for
+a fresh run. The image adapter reads a tensor state dict; custom adapters own
+their file formats and validate records before applying weights. EMA and the
+schedule-free average start from the initialized network. Resume uses only the
+checkpoint, even when the original file has been removed. Optional adapter
+`state_dict`/`load_state_dict` hooks keep records in the step's `model` extension;
+`check_checkpoint(saved)` validates the complete saved model before resume or
+network extraction applies weights.
+
+A network factory may declare its spatial output/input ratio with a positive
+rational `scale` attribute, or a `scale(arguments)` callable receiving its
+configured arguments without `type`. The shared configuration validation used
+by training, REST validation and job acceptance compares the declaration with
+every training/evaluation data ratio before constructing a network or acquiring
+CUDA resources. Image degradation data uses its pipeline's GT/LQ ratio.
+Networks without a declaration impose no ratio, including factories with an
+ordinary constructor argument named `scale`.
 
 To decay from the initial learning rate without warmup, select
 `{type: warmup_cosine, warmup: 0, minimum: 0.2}`. The coefficient starts at `1.0`
@@ -186,11 +246,12 @@ continues from the saved count when resuming a checkpoint.
 | `evaluation_interval` | Required and positive when `data.evaluation` is nonempty. |
 
 `register(kind, name)(component)` and `lookup(kind, name)` support `network`,
-`loss`, `step`, `optimizer`, `scheduler`, `dataset`, and `degradation`. Unknown
+`model`, `loss`, `step`, `optimizer`, `scheduler`, `dataset`, `degradation`, and `operation`. Unknown
 names report the available names. Extend `TrainingStep`, or `DefaultStep` for a
 compatible supervised model, to own model-specific updates, state or evaluation.
-Network classes and steps can implement `check_config`; steps can implement
-`check_resume`. Steps can also override these optional, default no-op methods:
+Network classes and steps can implement resource-free `check_config`; training,
+REST validation and job acceptance use the same component checks. An omitted
+seed remains absent during this validation. Steps can implement `check_resume`. Steps can also override these optional, default no-op methods:
 
 - `initialize(self)` runs once after step construction for a **fresh** training
   call, before data is supplied or any update runs. Load initial model weights
@@ -213,7 +274,9 @@ Network classes and steps can implement `check_config`; steps can implement
   record and reason when they are missing or inconsistent. This method runs on
   resume before step construction and on network extraction, export and
   calibration before applying weights. It must not mutate `saved` or construct
-  training resources. Inference never constructs the training step or optimizer.
+  training resources. Inference never constructs the training step. An optimizer
+  is reconstructed only when recovering a schedule-free average from its state
+  while the saved average slot holds EMA.
 
 Move fresh-only weight file reads from constructors and `check_config` into
 `initialize`. A resumed run can then continue after that initial file is removed;
@@ -459,8 +522,8 @@ pixtreme-train describe --import my_trainer > components.json
 ```
 
 Repeat `--import MODULE` to load several registration modules. Python callers
-use the same operation. The command sends module-import messages to standard
-error so standard output contains just the JSON document:
+can call the description operation directly. The command obtains the JSON document
+from the server; registration-module messages remain in the server log:
 
 ```python
 from pixtreme.train.common import describe_components
@@ -483,8 +546,9 @@ The result contains these JSON-compatible entries:
 | Entry | Contents |
 | --- | --- |
 | `imports` | Explicit module names passed to this call. Include these modules in the YAML's `imports` so another process can resolve the same names. |
-| `components.<kind>.<name>` | `description`, `source` (`declaration` or `signature`), `schema`, `injected`, and `unknown`. Kinds are the same seven kinds accepted by `register`. |
-| `configuration` | JSON Schema describing the common YAML envelope, defaults, training options, and references between named components. |
+| `components.<kind>.<name>` | `description`, `source` (`declaration` or `signature`), `schema`, `injected`, and `unknown`. Kinds are the same nine kinds accepted by `register`. |
+| `configuration` | JSON Schema describing the training YAML envelope, defaults, options, and references between named components. |
+| `operation_configuration` | JSON Schema for an operation request, using the selected operation's declaration. |
 | `degradation_pipeline` | JSON Schema for the ordered GT/LQ pipeline, from the same declaration used by its validator. |
 | `temporal_compression` | JSON Schema for temporal compression, from the same declaration used by its validator. |
 
@@ -530,65 +594,364 @@ validation. In particular, leave `train.seed` absent to choose it once at run
 start or reuse the checkpoint's seed on resume. There is no configuration
 default for that key, and explicit `null` is invalid.
 
-### Build configuration in a browser
+### Server, job queue and browser configuration
 
-Install the optional WebUI dependencies and start the local configuration builder:
+Install the optional server and start one service for REST requests and the WebUI:
 
 ```console
-pip install 'pixtreme-train[webui]'
-pixtreme-train webui --import my_trainer
+pip install 'pixtreme-train[server]'
+pixtreme-train serve --workdir runs/server --import my_trainer
 ```
 
-Open `http://127.0.0.1:7860`. Repeat `--import MODULE` for additional registration
-modules; `--port PORT` selects another port between 1 and 65535. The server binds
-to `127.0.0.1`. It loads the selected modules at startup and includes the same
-module list in exported YAML. Restart with different `--import` arguments to
-change that list. Without the extra, the command explains how to install it;
-training and `describe` do not require these dependencies.
+Open `http://127.0.0.1:7860`. `--host` defaults to `127.0.0.1`, and `--port`
+selects another port between 1 and 65535. Repeat `--import MODULE` to load
+registration modules. The client commands use `--server URL` when connecting
+to another address. The server extra is required only by `serve`; client
+commands use Python's standard `urllib.request` and do not import the server.
 
-Use **Add entry** to name networks, losses, and optimizers. Select their registered
+```console
+pixtreme-train describe --server http://127.0.0.1:7860
+pixtreme-train train config.yaml --output runs/first
+pixtreme-train list
+pixtreme-train status JOB_ID
+pixtreme-train cancel JOB_ID
+pixtreme-train delete JOB_ID
+```
+
+A job runs one training run or one registered operation in a separate Python
+interpreter. Submission validates the configuration and selected components
+without constructing a network, allocating GPU resources or running a codec.
+The job validates its materials and runtime environment after receiving an
+execution slot. Invalid materials fail that job and release its slot; other
+jobs and the REST API continue running. Registration modules selected at server startup or through requests are
+retained by the server and loaded in the learner and its sample suppliers.
+Their execution context stays separate from the original configuration's
+`imports`, preserving existing checkpoint conditions. YAML export includes the
+selected modules so the exported file can resolve its parts independently.
+The accepted configuration is a snapshot: editing the source YAML afterward does not change an accepted job.
+
+The queue gives slots to jobs in acceptance order. Its default maximum is one
+running job. Change **Maximum concurrent jobs** in the WebUI or use
+`PUT /api/settings` to save another positive integer without restarting the
+server. Lowering the maximum lets existing jobs finish and delays new starts
+until the active count falls below the new maximum. Slots return after the
+job's process and suppliers have been reclaimed. The limit applies to jobs
+in this server; it does not coordinate with GPU users outside the server.
+
+`WORKDIR/jobs.sqlite3` keeps accepted configurations, states, checkpoint
+notifications, operation results, cancellation signals, exit codes and the
+saved concurrency limit in SQLite transactions. `queued`, `running` and
+`cancelling` jobs cannot be deleted. Cancel a queued job before deleting its
+record. Deletion removes the record and leaves output files intact. A restart
+retains deletion, cancellation and the concurrency limit. It stops surviving
+processes from the previous execution and records active jobs as `interrupted`,
+without running them again. For training, submit a new job with `--resume`
+pointing to the last published checkpoint shown in the job's status. The
+checkpoint, rather than a database counter, determines resumed samples and RNG.
+
+The training and operation clients follow the accepted job until it ends. Each
+HTTP request has a finite ten-second timeout; the job may take longer. Success
+prints the last checkpoint path for training or a JSON result for an operation
+and returns `0`. Input errors return `2`, supply timeouts return `75`, and the
+client's SIGINT and SIGTERM request cancellation and return `130` and `143`.
+Cancellation records the signal before stopping execution. Training saves only
+completed updates and discards incomplete evaluation results. Operations stop
+without a checkpoint requirement and do not report incomplete results as success.
+If a connection is lost after submission, the client does not submit the job
+again; it explains how to check the job list. If no server is reachable, the
+client shows the `pixtreme-train serve` command and returns `2`.
+
+The client's CONFIG, output and resume paths resolve from the client's working
+directory. Relative paths and patterns inside YAML resolve in the job process
+from CONFIG's containing directory. Other string values retain their meaning.
+The WebUI shows an editable **Configuration base directory** for jobs submitted
+from the browser. The server's own working directory stays unchanged.
+
+Use **Add entry** to name networks, losses and optimizers. Select their registered
 types, connect each optimizer's `networks` list to the network names, then choose
-`data.train` and enter the training progress settings. For the default step, name
-the single network `main`, add at least one loss, and use one optimizer. Enable an
-optional key with its **Include** checkbox; leaving it unchecked omits the key.
-The displayed defaults describe what resolution supplies when a key is omitted;
-the form does not insert component constructor defaults. Leave `train.seed`
-unchecked to preserve its omission rather than setting it to `null`.
+`data.train` and enter the training progress settings. For the default step,
+name the network `main`, add at least one loss, and use one optimizer. Select
+**Registered operation** to use the chosen operation's declared keys instead.
+An **Include** checkbox enables an optional key; unchecked keys remain omitted.
+Leave `train.seed` unchecked to preserve omission rather than inserting `null`.
 
-The form handles nested objects, named mappings, arrays and fixed-length tuples,
-enum and constant choices, `anyOf`/`oneOf` alternatives, and local JSON Pointer
-`$ref` references. Select the `choices` or `range` alternative to enter sampled
-values. For opaque component keys, use **Add entry** and enter the value as JSON.
-Fields with unknown types, external or cyclic references, `allOf`, conditionals,
-or pattern-based objects use a JSON value editor. External references are not
-fetched. **Edit configuration as JSON** can replace the whole form for more
-complex inputs. The form guides entry; the server remains responsible for
-constraints and checks between fields.
+The form supports nested objects, named mappings, arrays, fixed-length tuples,
+choices and local schema references. Complex or undeclared values have JSON
+controls, and **Edit configuration as JSON** replaces the whole form. Loading
+JSON selects the job kind from that document and keeps its own `imports`,
+separately from the server's registrations. **Validate**
+and **Export YAML** use the same core resolver as job submission. Export shows
+resolved defaults and offers **Download config.yaml**. **Submit job** uses the
+same REST API as the command client. The queue lists states and results, provides
+cancellation and record deletion, and refreshes while the page is visible.
+All HTML, CSS and JavaScript are included in the wheel.
 
-Click **Validate** to check the configuration, or **Export YAML** to check it and
-show the resulting YAML with resolved defaults. The **Download config.yaml** link
-saves that YAML. Both operations use `resolve_config`, report its key locations
-and reasons on failure, and preserve fields that resolution leaves absent. Save
-the YAML and pass it to `pixtreme-train train config.yaml --output runs/first`.
-The builder does not start training. Its HTML, CSS, and JavaScript ship in the
-wheel and load without an external CDN, font, or script.
-
-Python callers with the extra installed can use
-`pixtreme.train.common.webui.create_app(imports=["my_trainer"])`. Its HTTP endpoints
-are:
+Python callers with the server extra can use
+`pixtreme.train.common.server.create_app(workdir="runs/server", imports=["my_trainer"])`.
+Start it using the ASGI server's lifespan support. The REST endpoints are:
 
 | Endpoint | Input and response |
 | --- | --- |
-| `GET /api/components` | No input. Returns the same JSON document as `describe_components`, including startup `imports`, component schemas, and the common configuration schema. |
-| `POST /api/validate` | The configuration object as a JSON request body. Returns `{"config": <resolved configuration>}`. |
-| `POST /api/yaml` | The same JSON body. Returns the resolved configuration as `application/yaml`, with attachment filename `config.yaml`. |
+| `GET /api/components?imports=MODULE` | Component and configuration descriptions. Repeat `imports` to select registration modules. |
+| `POST /api/validate` | A configuration object; returns `{"config": <resolved configuration>}`. |
+| `POST /api/yaml` | A configuration object; returns checked YAML with attachment filename `config.yaml`. |
+| `POST /api/jobs` | `config`, optional absolute `base_dir` (default server work directory), and training `output` with optional `resume`. Returns the accepted record and ID with status 201. Operation paths are declared operation keys. |
+| `GET /api/jobs` | Job records, newest acceptance first. |
+| `GET /api/jobs/ID` | The accepted configuration, state, completed updates, checkpoint, result, reason and exit code. |
+| `POST /api/jobs/ID/cancel` | `{}` for SIGTERM, or `{"signal": 2}` / `{"signal": 15}`. Returns the recorded cancellation. |
+| `DELETE /api/jobs/ID` | Removes a terminal record; returns 204. Nonterminal records return 409. |
+| `GET /api/settings` | Saved `concurrency` and the browser's default `base_dir`. |
+| `PUT /api/settings` | `{"concurrency": POSITIVE_INTEGER}`; saves and returns the limit. |
 
-Both POST endpoints insert the startup `imports` when omitted. If an `imports`
-key is supplied, it must exactly match the startup list. HTTP requests never load
-other modules. Configuration errors return status 422 and
-`{"detail": "<resolver error, including its key location>"}`. JSON syntax errors
-use FastAPI's normal 422 response. These operations import component dependencies
-but do not initialize training, allocate GPU resources, or execute codecs.
+Configuration errors return 422 with `{"detail": "<located resolver error>"}`;
+unknown job IDs return 404. The interactive REST description is at `/docs`.
+
+### Built-in operations
+
+The server registers `video_index`, `inference`, `evaluation`, and `export_weights`.
+Submit them with `pixtreme-train operate request.yaml --server URL` or as
+`POST /api/jobs` requests. They use the same queue and durable results as training.
+Python programs can call `core.execution.jobs.execute_job` directly; include
+`pixtreme.train.common.artifacts.operations` in the request's `imports` to register
+`evaluation` and `export_weights`. Core does not import artifact creation.
+
+```yaml
+operation:
+  type: video_index
+  index_paths:
+    clips/example.mov: indexes/example.json
+```
+
+`index_paths` is the same source-to-cache mapping used by video data. Create its
+parent directories first. Matching caches are reused without scanning the source.
+The result is `indexes`, a list of `source`, `path`, and `frame_count` records.
+Unlike data's default warning-and-continue behavior, an index operation fails if
+it cannot save an index, identifying the video, destination, and reason.
+
+```yaml
+imports: [my_model.components]
+operation:
+  type: inference
+  checkpoint: runs/example/checkpoint_00000100.pt
+  name: main
+  weights: null
+  device: cuda
+  output: predictions
+  data:
+    validation:
+      type: video_stream_evaluation
+      paths: [clips/example.mov]
+      frames: 8
+      scale: 2
+```
+
+Checkpoint operations accept `checkpoint`, `output`, `name` (default `main`),
+`weights` (`null`, `training`, `ema`, or `schedulefree_average`) and `device`
+(default `cuda`; export always prepares CPU tensors). The default weight choice
+uses the existing checkpoint average preference. Inference and evaluation accept
+named evaluation `data` declarations; omitted `data` uses the checkpoint's
+evaluation data. Operation overrides do not modify the checkpoint.
+
+`video_index`, `inference`, and `evaluation` accept `operation.read_timeout`
+(default `600` seconds). The value must be finite and greater than zero;
+`null`, booleans and nonpositive values are rejected. This setting is separate
+from training's `train.supply_timeout`. It bounds each active video preparation,
+decoded-frame receive, and reader-close wait, rather than the complete operation
+or model computation. The server's existing queue monitor enforces the deadline
+outside the job interpreter, reclaims its process group, and records a failed
+job with exit code `75`, no successful result, and the source, stage and timeout
+reason. API queries and other jobs remain available; the recovered slot can run
+the next queued job. The server does not retry the operation automatically.
+
+The deadline is enforced for jobs run by the server, including command
+submissions. A Python caller of `execute_job` can provide `video_read_progress`
+to receive active-wait records (or `None` when a wait ends); direct calls do not
+terminate their own interpreter. On forced termination, unpublished temporary
+directories named `.inference-*` or `.evaluation-*` may remain beside the
+requested output. Their names do not identify the owning job, so the server
+leaves them in place. They are not successful output directories. An existing
+valid output is preserved.
+
+Inference and evaluation use the checkpoint's `step.model` adapter and restore
+its saved model records. They carry temporal state between deliveries of one
+material and start a fresh adapter for the next material. An independent step
+without a model adapter is rejected for inference and evaluation: the error
+identifies the step and requires `step.model`, because the operation cannot
+otherwise guarantee the same network call as training. `DefaultStep` retains
+its default image call. Computation uses float32.
+
+In these two operations, `video_evaluation` is executed as
+`video_stream_evaluation` with the same supported settings to include every
+selected frame, including a short final delivery. Unsupported keys are rejected.
+Results and job records contain `data_types`, mapping each data name to its
+`requested` and `effective` type. Training's clip-based `video_evaluation` keeps
+its existing behavior; its metrics can differ from the operation because it
+omits the short tail.
+
+Inference creates a new directory of numbered float32 EXR pictures and
+`manifest.json`; it does not encode a video container. Pixel values retain the
+dataset's output color and clipping policy. The manifest and job result identify
+source weights and list every material's input frame, output frame, time, and
+output file. Each material's `metadata` identifies its spatial scale,
+input/output color, normalization and clipping.
+The manifest records the transfer function; EXR chromaticities alone do not
+identify it. These conventions are stored only in `materials[i].metadata`;
+there is no top-level `metadata`, including when all materials share a color.
+An interrupted or failed operation does not publish a partial directory.
+
+Change `type` to `evaluation` to record the same per-frame metrics, conditions,
+and frame-weighted aggregation used by training. Its new output directory
+contains one JSON report per named dataset. The result includes `source`,
+`data_types`, `evaluations` (the complete named reports), and `paths`.
+
+```yaml
+imports: [my_model.components]
+operation:
+  type: export_weights
+  checkpoint: runs/example/checkpoint_00000100.pt
+  output: inference-weights
+  weights: training
+  metadata:
+    scale: 2
+    input_color: {colorspace: Rec.709, gamma: sRGB}
+    output_color: {colorspace: Rec.709, gamma: sRGB}
+    normalization: float32 scene values
+    value_clipping: codec_only
+```
+
+The export operation calls the existing `export_weights` artifact writer.
+`ModelAdapter.transform(state)` supplies key/value conversions and defaults to
+identity; `ModelAdapter.inference_metadata()` supplies safetensors string header
+values and defaults to `None`. Both hooks see restored model records. Independent
+`TrainingStep` implementations without a model adapter export unchanged tensor
+keys and only the configured manifest metadata. The result includes the artifact
+`path` and its manifest's `source` and `metadata`.
+
+### Register model operations
+
+Keep operation adapters separate from their registration module. For example,
+save this adapter in `my_model/operations.py`:
+
+```python
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+from pixtreme.train.common import write_text
+from pixtreme.train.common.core.ports import Operation
+
+
+class IndexConfig(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    type: Literal["index"]
+    source: str
+    target: str
+
+
+class Index(Operation):
+    @staticmethod
+    def config_schema():
+        return IndexConfig.model_json_schema()
+
+    @staticmethod
+    def resolve_config(entry):
+        return IndexConfig.model_validate(entry).model_dump()
+
+    @staticmethod
+    def check_runtime(entry):
+        if not Path(entry["source"]).is_file():
+            raise ValueError("operation.source: file is missing")
+
+    @staticmethod
+    def run(entry):
+        target = Path(entry["target"])
+        write_text(target, Path(entry["source"]).read_text(), prefix=".index-")
+        return {"path": str(target.resolve())}
+```
+
+#### Operation registration module
+
+Create an empty `my_model/__init__.py` and keep registration only in
+`my_model/components.py`:
+
+```python
+from pixtreme.train.common import register
+from .operations import Index
+
+register("operation", "index")(Index)
+```
+
+An operation uses the same `config_schema()` / `resolve_config()` declaration
+mechanism as a data adapter. Shape validation must not open materials,
+construct networks or allocate GPU resources. `check_runtime(entry)` runs after
+the job has a slot and before `run(entry)` produces output. `run` returns a
+JSON-compatible mapping, such as paths and measurements. An operation can
+require a checkpoint through its own declared key; unrelated operations need
+no learning settings or checkpoint. Adapters must publish complete artifacts
+atomically and clean temporary output when interrupted.
+
+Save this operation request as `index.yaml`:
+
+```yaml
+imports: [my_model.components]
+operation:
+  type: index
+  source: input.txt
+  target: index.txt
+```
+
+```console
+pixtreme-train operate index.yaml
+pixtreme-train operate index.yaml --set operation.target=another-index.txt
+pixtreme-train train config.yaml --output runs/second --set train.iterations=2000
+```
+
+Both commands support repeated `--set dotted.key=YAML_VALUE` arguments. Overrides
+change the submitted configuration and leave the source YAML untouched. An
+operation's overrides do not change the training conditions recorded in an
+input checkpoint. `describe` and the WebUI expose the same operation declaration.
+`resolve_config` and
+`pixtreme.train.common.core.execution.jobs.execute_job` are also available to
+Python callers without starting a server. Direct `train()` callers can pass
+`registration_imports=[...]` for additional runtime registrations while keeping
+checkpoint conditions unchanged. Its optional `checkpoint_published(path,
+completed_updates)` callback runs after a complete checkpoint is published;
+progress notifications describe published checkpoints rather than unused samples.
+
+### Migration to the server commands
+
+| Previous entry | Replacement |
+| --- | --- |
+| `pip install 'pixtreme-train[webui]'` | `pip install 'pixtreme-train[server]'` |
+| `pixtreme-train webui --import MODULE` | `pixtreme-train serve --workdir runs/server --import MODULE` |
+| `pixtreme-train train CONFIG --output DIR [--resume CHECKPOINT]` | Keep those arguments and start a server first. Add `--server URL` for a nondefault address. |
+| Local `pixtreme-train describe --import MODULE` | The same command queries the server; use `describe_components(imports=[...])` for a direct Python call. |
+| A trainer repository's `index`, `test`, `infer`, `evaluate` or `export` command | Register each operation from that repository's `components` module and call `pixtreme-train operate CONFIG`. |
+| `pixtreme.train.common.webui.create_app` | `pixtreme.train.common.server.create_app(workdir=..., imports=...)` |
+
+The 70 names exported by `pixtreme.train.common`, existing training YAML keys,
+component registration names and version-two checkpoint format keep their
+meaning. Trainer repositories keep existing `imports` module paths importable
+when moving registrations into `components`, and register each name once. They
+can remove their old command after verifying the equivalent registered operation.
+
+### Python module paths
+
+The training library keeps its 70 names at `pixtreme.train.common`. Import
+`export_weights`, `calibrate`, and `write_evaluation` from that root in application
+code. Their implementation modules are now
+`pixtreme.train.common.artifacts.export`,
+`pixtreme.train.common.artifacts.calibration`, and
+`pixtreme.train.common.artifacts.evaluation`; the old `common.export`,
+`common.calibration`, and `common.evaluation` modules are removed.
+
+The WebUI app moves from `pixtreme.train.common.webui.create_app` to
+`pixtreme.train.common.server.create_app`. The installed `pixtreme-train`
+training command keeps its configuration, output and resume arguments and exit codes
+while becoming a REST client. Its wheel entry point is `pixtreme.train.common.cli.main:main`. Python callers that imported
+`pixtreme.train.common.cli.main` as a function should instead use
+`from pixtreme.train.common.cli.main import main`; module invocation uses
+`python -m pixtreme.train.common.cli.main`.
 
 ### Image data and degradation
 
@@ -1015,6 +1378,29 @@ Use a separate destination for each material whose LQ you want to retain.
 | `index_paths` | Optional mapping from expanded video file paths to index JSON destinations. Keys name individual videos, including directory-collected videos, using the spelling returned by `video_paths`; directory and saved-index JSON keys are rejected. Omit it to keep rebuilding video paths without saving indexes. Available for training and evaluation. |
 | `patch_size` | Training only: `null` (return the entire prepared clip), or final GT patch size divisible by `scale`. Patches are cut after temporal compression. When set, it must fit `crop_size` and every source. |
 | `patches_per_clip` | Training only: `1`; positive integer number of consecutive samples from each decoded/compressed clip. Values above `1` require `patch_size`. Independent of `train.batch_size`; a clip's samples may span batches. |
+| `sampling` | Training only: `material` (choose a material uniformly, then an eligible start), or `uniform_start` (choose uniformly among all eligible material/start pairs). |
+| `batch_mode` | Training only: `independent` (default), or `contiguous` (split each prepared temporal sequence into consecutive clips within a batch). Receives `train.batch_size` through the data type's batch sampler. |
+
+`sampling: uniform_start` counts starts after applying `frames`, `frame_step`,
+`time_range` and `gop_aligned`. Materials too short to supply a full clip
+contribute no starts. The registered data type selects the material, so direct
+numbered access and training supply use the same population; the material index
+in `(number, material)` does not constrain this mode. Leaving `sampling` unset
+keeps existing material choices, clips and random draws.
+
+With `batch_mode: contiguous`, each selected material provides its longest
+eligible sequence up to the remaining batch size, in complete `frames`-long
+clips. Starts obey `frame_step`, `time_range` and `gop_aligned` for that sequence.
+The data type prepares and, when enabled, compresses the sequence once, then
+returns successive clips as separate samples. Short materials fill part of the
+batch; another material selection fills the rest. Source crops and compression
+choices are shared within each sequence. Final patch positions and augmentation
+are drawn separately for each sample. Batch numbering and sample-derived RNGs
+reproduce unused prefetched work after resume without adding checkpoint state.
+For direct batches, iterate `dataset.batch_sampler(generator, completed_updates,
+batch_size=size)` and pass each yielded index list to `dataset[indices]`.
+This mode requires `scene_cut_probability: 0` and `patches_per_clip: 1`: each
+sequence stays within one material and each consecutive clip is one sample.
 
 Each decode retry discards incomplete output and uses a fresh decoder with the
 same material, time interval and encoded input. Warnings identify the material,
@@ -1056,6 +1442,9 @@ Direct callers use the same behavior through
 always scans and does not save. `VideoIndex.save(destination)` also uses complete
 file replacement, but reports save errors to its caller. `VideoIndex.load(path)`
 loads a saved index without scanning and reports errors rather than rebuilding.
+Pass `strict_cache=True` to `build` to turn a cache save failure into a
+`ValueError` with the source, destination and reason. The default is `False`;
+video data keeps its warning-and-continue behavior.
 New JSON indexes use version 3. Packets have explicit zero-based decode-order
 `packet_index` values; display frames refer to those values. They contain
 transport timestamps (unknown packet PTS, DTS or duration remains unknown), codec
@@ -1272,7 +1661,7 @@ missing references and native decoder errors still raise `RuntimeError`.
 This applies to clips encoded internally by temporal compression. Source video
 readers also use the decoder's default mode without analysis.
 
-Direct Python operations include `VideoIndex.build(source, *, cache_path=None)`,
+Direct Python operations include `VideoIndex.build(source, *, cache_path=None, strict_cache=False)`,
 `VideoIndex.save/load`, `VideoFrame`,
 `ClipSampler`/`ClipSelection`, `VideoField`/`VideoSample`,
 `VideoClipReader.read/close`, and
@@ -1558,33 +1947,50 @@ PSNR/SSIM calls using scalar tolerance; analytical raw/EMA PSNR differences
 use absolute error `1e-4` dB. Float32 evaluation is checked even inside an outer
 bf16 autocast context, with the network's training mode restored afterward.
 
-`load_network(checkpoint, name="main", *, ema=True, device="cpu")` restores a
+`load_network(checkpoint, name="main", *, ema=True, device="cpu", weights=None)` restores a
 named network in eval mode, preferring EMA and falling back to training weights
 when that network has no EMA. Import the trainer's registration module first.
 The checkpoint's configuration describes its data, colors and clipping policy.
 The registered step's `check_checkpoint` validates model records first; rejected
 records never become an inference network or a published weight artifact.
 
+`weights="training"`, `"ema"`, or `"schedulefree_average"` explicitly selects
+the weights for `load_network`, `export_weights`, `step.evaluation_networks`,
+and `step.evaluate`. An explicit `weights` selection takes precedence over
+`ema`, including when `ema=False`. A requested unavailable average is an error.
+With `weights=None`, `ema=True` keeps its existing preference for the saved
+average, falling back to training weights. Evaluation prefers configured EMA,
+then the schedule-free average, then training weights. Export provenance records
+`source.weight_selection` as `training`, `ema`, or `schedulefree_average`;
+`source.ema` is true only for EMA. Evaluation conditions use the same names.
+
 `export_weights(checkpoint, output, *, name="main", ema=True, metadata,
-transform=None, inference_metadata=None)` writes a new artifact directory containing `weights.safetensors`
+transform=..., inference_metadata=..., weights=None)` writes a new artifact directory containing `weights.safetensors`
 and `manifest.json`, with source checkpoint SHA256, selected network/weights and
 completed update count. The manifest's `metadata` must declare positive integer `scale`,
 `input_color` and `output_color` (`colorspace` and `gamma`), `normalization`, and
 `value_clipping`. Optional `transform(state_dict)` converts tensor names/values
 before tensoracle writes safetensors. The artifact contains inference weights,
 not optimizer, RNG or resumable training state.
+After the transform, floating tensors are converted to contiguous CPU float32
+values. Integer and boolean buffers retain their dtype and values; noncontiguous
+views are supported.
 Export and calibration deserialize the source checkpoint once and share that
-validated content for weight selection and provenance. The SHA256 is computed
-from the same open source file before deserialization.
+validated content for weight selection and provenance. Export restores the model
+adapter from that same snapshot. Omitted `transform` and `inference_metadata`
+use its hooks; an explicit callable/mapping overrides the corresponding hook,
+and explicit `None` suppresses it. Models with the default hooks and independent
+steps without a model adapter keep identity tensor keys and no header metadata.
+The SHA256 is computed from the same open source file before deserialization.
 
 Pass `inference_metadata` to put the trainer's string keys and string values
 directly into `weights.safetensors`'s `__metadata__` header. An inference consumer
 can then read these conventions from that file alone. This mapping is the source
 for the header and is not copied into `manifest.json`; the existing structured
 `metadata` argument continues to describe the manifest. The trainer chooses both
-declarations and keeps any shared conventions consistent. Export does not infer
-header fields from the checkpoint, convert values to strings, or compare header
-fields with the manifest or saved model records.
+declarations and keeps any shared conventions consistent. The model adapter owns
+the default header values; export does not invent header fields, convert values
+to strings, or compare header fields with the manifest or saved model records.
 
 For example, a trainer with cda-vsr-style inference conditions can declare its
 header's wire values explicitly:
@@ -1615,8 +2021,9 @@ before applying weights or calling `transform`; an incompatible record prevents
 publication even when `inference_metadata` is valid. The trainer remains
 responsible for choosing header values that describe the checked model.
 
-Omitting `inference_metadata` or passing `None` preserves metadata-free weight
-bytes; `{}` writes an empty header mapping. Tensoracle validates this argument:
+Passing `inference_metadata=None` preserves metadata-free weight bytes, as does
+omitting it when the model hook returns `None`; `{}` writes an empty header
+mapping. Tensoracle validates this argument:
 non-string keys or values raise `TypeError`, and invalid UTF-8 or an oversized
 header raises `ValueError`. Empty strings, Unicode, whitespace and embedded NUL
 characters are preserved. Export propagates the converter's exception with
@@ -1640,8 +2047,8 @@ TensorRT engine.
 scalar Scale network in a version 2 checkpoint: the selected raw/EMA weight and
 its analytical float32 output are exact, including fallback when EMA is absent.
 CPU export checks read safetensors through a separate reader and compare a
-known conversion, `gain = selected_weight * 2`, exactly. Omitting header metadata
-also preserves the bytes produced by the metadata-free safetensors writer.
+known conversion, `gain = selected_weight * 2`, exactly. Models with the default
+header hook also preserve the bytes produced by the metadata-free safetensors writer.
 The caller provides the mathematical reference for other transforms.
 
 GPU calibration references use the measured GPU reference environment.
