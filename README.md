@@ -753,12 +753,18 @@ selecting an operation loads its implementation dependencies.
 ```yaml
 operation:
   type: video_index
-  index_paths:
-    clips/example.mov: indexes/example.json
+  paths: [clips]
+  index_location: beside
 ```
 
-`index_paths` is the same source-to-cache mapping used by video data. Create its
-parent directories first. Matching caches are reused without scanning the source.
+`paths` accepts video files and directories, expanding directories recursively
+with the same selection and ordering as video data. `index_location` accepts
+`beside` or `{directory: indexes}`, using the same per-video destinations as data.
+An `index_paths` entry overrides the rule for that video; existing requests with
+only `index_paths: {clips/example.mov: indexes/example.json}` remain supported.
+Create parent directories for explicit `index_paths` destinations first. A
+directory selected by `index_location` is created when saving. Every selected
+video must have a destination. Matching caches are reused without scanning the source.
 The result is `indexes`, a list of `source`, `path`, and `frame_count` records.
 Unlike data's default warning-and-continue behavior, an index operation fails if
 it cannot save an index, identifying the video, destination, and reason.
@@ -1499,7 +1505,7 @@ Use a separate destination for each material whose LQ you want to retain.
 | `frames`, `scale`, `frame_step` | `1`, `1`, `1`; clip length, spatial reduction, and source-frame stride. |
 | `time_range` | `null`, or `[start, end]` in seconds. |
 | `gop_aligned` | `false`; constrain selected starts to GOP boundaries when enabled. |
-| `scene_cut_probability` | `0.0`; mixing needs at least two frames and two distinct materials. Evaluation forbids mixing. |
+| `scene_cut_probability` | `0.0`; probability of attempting a material switch within each temporal clip, including contiguous clips. Missing alternatives leave the clip uncut. One frame or one material warns before training and continues without cuts. Evaluation forbids mixing. |
 | `crop_size` | `null`, or GT crop size divisible by `scale`, selected before LQ reduction and temporal compression; it is the final GT size unless `patch_size` is set. Clips can mix source dimensions when a common crop is set. |
 | `crop_grid` | Training only: `1`; positive integer spacing of crop origins in original LQ pixels. Applies before compression and to final patches, together with every field's pixel alignment. It constrains positions, not crop/patch sizes. |
 | `material_seed` | `null`, or a nonnegative integer controlling video material/clip selection, crops, augmentation and compression choices independently of `train.seed`. A new run resolves omitted values once and records them in its configuration/checkpoints. Available for training and evaluation. |
@@ -1508,7 +1514,8 @@ Use a separate destination for each material whose LQ you want to retain.
 | `temporal_compression` | `null`, or a HEVC settings mapping as below. |
 | `lq_resize` | `rgb`; `ycbcr` selects source YCbCr reduction before encoder conversion and requires `temporal_compression`. Applies to training and evaluation. |
 | `decode_retries` | `2`; nonnegative integer number of extra attempts after a source or LQ decoding failure, excluding the first attempt. `0` disables retries. Applies to all video data types. |
-| `index_paths` | Optional mapping from expanded video file paths to index JSON destinations. Keys name individual videos, including directory-collected videos, using the spelling returned by `video_paths`; directory and saved-index JSON keys are rejected. Omit it to keep rebuilding video paths without saving indexes. Available for training and evaluation. |
+| `index_paths` | Optional mapping from expanded video file paths to index JSON destinations, overriding `index_location` per video. Keys name individual videos, including directory-collected videos, using the spelling returned by `video_paths`; directory and saved-index JSON keys are rejected. Available for training and evaluation. |
+| `index_location` | `null` (no fallback destination), `beside` (save `.<video filename>.index.json` next to each video), or `{directory: <path>}` (save source-path-hashed names in that directory). Available for training and evaluation. |
 | `patch_size` | Training only: `null` (return the entire prepared clip), or final GT patch size divisible by `scale`. Patches are cut after temporal compression. When set, it must fit `crop_size` and every source. |
 | `patches_per_clip` | Training only: `1`; positive integer number of consecutive samples from each decoded/compressed clip. Values above `1` require `patch_size`. Independent of `train.batch_size`; a clip's samples may span batches. |
 | `sampling` | Training only: `material` (choose a material uniformly, then an eligible start), or `uniform_start` (choose uniformly among all eligible material/start pairs). |
@@ -1550,6 +1557,32 @@ numbered access and training supply use the same population; the material index
 in `(number, material)` does not constrain this mode. Leaving `sampling` unset
 keeps existing material choices, clips and random draws.
 
+`scene_cut_probability` applies once per temporal clip, independently of the
+number of patches derived from that clip. All its patches share the same cut.
+An independent clip with no eligible alternative is selected again from the
+full-length starts of one material, preserving `frames`, `frame_step`,
+`time_range` and `gop_aligned`. Material-first sampling keeps the requested first
+material; uniform-start sampling selects from all full-length starts. The
+observed proportion of cuts can therefore be lower than the configured value.
+
+Dataset construction now rejects configurations where any possible sampling
+branch cannot supply a complete clip. Previously such inputs could fail during
+training depending on the draw. For independent material-first sampling, every
+material must supply a full clip unless probability `1` guarantees a valid cut
+at every cut position. Uniform-start sampling needs at least one full-length
+start, or probability `1` with a valid alternative for every possible prefix.
+To migrate a rejected configuration, reduce `frames`, adjust the frame stride
+or time/GOP restrictions, supply longer or additional eligible materials, or
+use probability `1` only when every cut can succeed. Lowering the probability
+requires that the uncut branch can also succeed. Contiguous mode only needs
+one material able to supply a complete clip; shorter materials remain accepted.
+
+Positive probabilities with just one expanded material or `frames: 1` emit a
+Python `warnings` warning before training and continue without scene cuts.
+They still require an eligible full clip; an insufficient time range or source
+length is an error. Ordered video evaluation continues to reject positive
+probabilities. Probability `0` preserves existing selections and RNG draws.
+
 With `batch_mode: contiguous`, each selected material provides its longest
 eligible sequence up to the remaining batch size, in complete `frames`-long
 clips. Starts obey `frame_step`, `time_range` and `gop_aligned` for that sequence.
@@ -1561,8 +1594,17 @@ are drawn separately for each sample. Batch numbering and sample-derived RNGs
 reproduce unused prefetched work after resume without adding checkpoint state.
 For direct batches, iterate `dataset.batch_sampler(generator, completed_updates,
 batch_size=size)` and pass each yielded index list to `dataset[indices]`.
-This mode requires `scene_cut_probability: 0` and `patches_per_clip: 1`: each
-sequence stays within one material and each consecutive clip is one sample.
+This mode requires `patches_per_clip: 1`: each consecutive clip is one sample.
+With positive `scene_cut_probability`, each output clip can switch within its
+frames, replacing the remainder of the prepared sequence with another material.
+Each replacement must match the preceding material's dimensions and provide
+the entire remaining sequence under the configured stride, time range and GOP
+start restriction. Missing alternatives leave the current sequence intact.
+Several cuts can occur, including a return to an earlier material. The source
+crop, degradation choices and compression stream remain shared across cuts;
+cuts neither restart the encoder nor request an extra I frame. Samples retain
+per-frame source paths and times, with reset flags derived from source changes.
+Probability `0` retains the previous contiguous selections and RNG consumption.
 
 Each decode retry discards incomplete output and uses a fresh decoder with the
 same material, time interval and encoded input. Warnings identify the material,
@@ -1575,12 +1617,26 @@ access units are staged in a temporary file and replayed without encoding again;
 the file is closed on completion, failure or early exit. A decode call that never
 returns is handled by the training supply time limit, separately from retries.
 
-To reuse indexes across starts, choose a destination for each video. The names
-and directories belong to the caller; the foundation does not impose a cache
-filename. Destination directories must already exist. For a source named
-`training.mov`, set `index_paths: {training.mov: .training.mov.index.json}` in
-its data entry, as in the training example below. Sources omitted from the
-mapping are scanned without saving an index.
+To reuse indexes across starts without listing each video's destination, set
+`paths: [videos]` and `index_location: beside` in a video data entry. Each video's
+index is saved next to it: `videos/training.mov` uses
+`videos/.training.mov.index.json`. New videos are inspected and saved on the next
+start; videos with matching indexes are reused.
+
+Use `index_location: {directory: indexes}` when you want to keep generated files
+out of the material directory, or cannot write there. The destination directory
+is created when an index needs saving; configuration validation creates no
+directories. Names contain the video filename and the first 16 hexadecimal
+digits of the SHA-256 of its resolved absolute path. Same-named videos in
+different directories get distinct destinations; relative and absolute spellings
+of one source share its destination. This hashes the path, not the video's bytes.
+
+For per-video destinations, set
+`index_paths: {training.mov: .training.mov.index.json}`, as in the example below.
+These entries override `index_location`; their parent directories must already
+exist. Videos with neither an explicit entry nor a location rule are inspected
+without saving. Saved index JSON files passed directly in `paths` are loaded as
+before, even when `index_location` is set.
 
 For `paths: [videos]`, a collected source `videos/training.mov` can use
 `index_paths: {videos/training.mov: indexes/training.json}`. A directory itself
