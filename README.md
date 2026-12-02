@@ -180,8 +180,8 @@ recover the other average.
 Single-network models can keep `DefaultStep` and register a model adapter:
 
 ```python
-from pixtreme.train.common import register
-from pixtreme.train.common.core import ModelAdapter
+from pixtreme.train.common import ModelAdapter, register
+
 
 @register("model", "my-model")
 class MyModel(ModelAdapter):
@@ -198,8 +198,31 @@ gradient checks, optimizer, scheduler and averaging. Omitting `step.model`
 selects the image adapter, which calls `network(sample["lq"])` once.
 Evaluation uses a separate adapter for each material stream, shares its state
 across deliveries, and measures every frame with the same common metrics.
-Operations can select the same adapter with
-`core.create_model_adapter(config["step"].get("model"))` and call `predict`.
+Built-in inference, evaluation and export operations restore the same adapter
+from the checkpoint.
+
+For a single-call image network, extend the public `ImageModel` adapter to keep
+its prediction and initial-weight loading while supplying model-specific export
+hooks:
+
+```python
+from pixtreme.train.common import ImageModel, register
+
+
+@register("model", "my-image")
+class MyImageModel(ImageModel):
+    def inference_metadata(self, network):
+        return {"architecture": "my-image", "parameters": str(sum(p.numel() for p in network.parameters()))}
+```
+
+Select it with `step: {type: default, model: {type: my-image}}` before training.
+`export_weights(checkpoint, output, metadata=...)`, imported from
+`pixtreme.train.common`, then writes these string values to the safetensors
+header. Override `transform(state)` when inference needs different tensor keys
+or values; its default keeps the tensor mapping unchanged. `ModelAdapter`,
+`ImageModel`, and the `Operation` port are root public names, so training
+repositories can implement and register adapters without importing internal
+packages.
 
 `step.initial_weights: /path/to/weights.pt` passes a path to
 `adapter.initialize(network, path)` through `DefaultStep.initialize`, only for
@@ -541,6 +564,11 @@ the Python process also appear. A registration module and its schema provider
 must themselves avoid starting training or allocating GPU resources at import
 or description time.
 
+The built-in operations `inference`, `video_index`, `evaluation`, and
+`export_weights` always appear in `components.operation` and
+`operation_configuration`, including in a fresh Python process without a server
+or an explicit import of the artifact operations.
+
 The result contains these JSON-compatible entries:
 
 | Entry | Contents |
@@ -708,12 +736,15 @@ unknown job IDs return 404. The interactive REST description is at `/docs`.
 
 ### Built-in operations
 
-The server registers `video_index`, `inference`, `evaluation`, and `export_weights`.
+The package registers `video_index`, `inference`, `evaluation`, and `export_weights`.
 Submit them with `pixtreme-train operate request.yaml --server URL` or as
 `POST /api/jobs` requests. They use the same queue and durable results as training.
-Python programs can call `core.execution.jobs.execute_job` directly; include
-`pixtreme.train.common.artifacts.operations` in the request's `imports` to register
-`evaluation` and `export_weights`. Core does not import artifact creation.
+Python programs can call `core.execution.jobs.execute_job` directly. All four
+operations are also available through `lookup("operation", name)` and
+`describe_components()` without additional registration imports. The package
+root supplies their deferred entries to the registry; core does not import
+artifact creation. Importing `pixtreme.train.common` alone does not load torch;
+selecting an operation loads its implementation dependencies.
 
 ```yaml
 operation:
@@ -821,8 +852,10 @@ operation:
 
 The export operation calls the existing `export_weights` artifact writer.
 `ModelAdapter.transform(state)` supplies key/value conversions and defaults to
-identity; `ModelAdapter.inference_metadata()` supplies safetensors string header
-values and defaults to `None`. Both hooks see restored model records. Independent
+identity; `ModelAdapter.inference_metadata(network)` supplies safetensors string
+header values and defaults to `None`. The metadata hook receives the restored
+network with the selected export weights, before `transform` runs. Both hooks
+see restored model records. Independent
 `TrainingStep` implementations without a model adapter export unchanged tensor
 keys and only the configured manifest metadata. The result includes the artifact
 `path` and its manifest's `source` and `metadata`.
@@ -837,8 +870,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
-from pixtreme.train.common import write_text
-from pixtreme.train.common.core.ports import Operation
+from pixtreme.train.common import Operation, write_text
 
 
 class IndexConfig(BaseModel):
@@ -1982,6 +2014,14 @@ use its hooks; an explicit callable/mapping overrides the corresponding hook,
 and explicit `None` suppresses it. Models with the default hooks and independent
 steps without a model adapter keep identity tensor keys and no header metadata.
 The SHA256 is computed from the same open source file before deserialization.
+
+`ModelAdapter.inference_metadata(network)` receives the exact restored network
+whose state dict supplies the export, after EMA or other weight selection and
+before `transform` converts tensor names or values. Derive header fields from
+this network's attributes instead of copying its configuration into adapter state.
+Adapters that previously defined `inference_metadata(self)` must add the
+`network` argument: `def inference_metadata(self, network): ...`. Update any
+direct calls to pass the selected restored network as well.
 
 Pass `inference_metadata` to put the trainer's string keys and string values
 directly into `weights.safetensors`'s `__metadata__` header. An inference consumer
