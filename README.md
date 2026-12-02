@@ -783,6 +783,55 @@ uses the existing checkpoint average preference. Inference and evaluation accept
 named evaluation `data` declarations; omitted `data` uses the checkpoint's
 evaluation data. Operation overrides do not modify the checkpoint.
 
+Inference and evaluation also accept `weights_file` instead of `checkpoint`.
+Specify exactly one input source. For a weight file, explicitly provide
+`network` and `model` declarations (`type` plus their registered constructor
+arguments), a nonnegative integer `seed`, and named `data`. The existing
+configuration-level `imports` loads those registrations. `name` names the
+selected network in the result; it defaults to `main`. The `weights` choice
+belongs to checkpoint inputs and must remain `null` for a weight file.
+`network`, `model`, and `seed` are rejected with a checkpoint, which supplies
+its own configuration and saved training seed. `export_weights` continues to
+accept checkpoints only.
+
+```yaml
+imports: [my_trainer]
+operation:
+  type: inference
+  weights_file: initial.pt
+  network: {type: tiny}
+  model: {type: image}
+  seed: 3
+  output: initial-predictions
+  data:
+    validation:
+      type: image_pair_evaluation
+      pairs: [[/data/lq.png, /data/gt.png]]
+      scale: 1
+```
+
+This example uses the built-in image adapter's PyTorch tensor state dictionary
+reader. For exported `weights.safetensors`, a BasicSR `.pth`, or another
+model-specific format, select the training repository's model adapter. Its
+existing `initialize(network, path)` hook reads and validates the file before
+applying weights; it owns tensor-key conversion and inference-record checks.
+The operation does not read `manifest.json` to infer configuration and does not
+reverse `transform` automatically. After initialization, the adapter's existing
+`state_dict`/`load_state_dict` hooks carry its records to fresh adapters for each
+material; transient prediction state stays within one material.
+
+`operation.seed` supplies the data constructor seed in place of a checkpoint's
+`train.seed`; a video entry's `material_seed` separately controls its material
+choices and takes precedence when specified. For weight-file inputs, omitted/null
+video `material_seed` values use `operation.seed`. Results identify the input in
+`source.kind` (`checkpoint` or `weights_file`). `source.sha256` hashes the actual
+input file, rather than a checkpoint named by an export manifest.
+`source.weights_file` records the weight-file path, `source.model_adapter` its
+explicit adapter declaration, and `source.seed` its data constructor seed.
+`source.weight_selection` is `null` for a weight file and retains the selected
+`training`, `ema`, or `schedulefree_average` value for a checkpoint. Failed
+initialization publishes no successful inference or evaluation output.
+
 `video_index`, `inference`, and `evaluation` accept `operation.read_timeout`
 (default `600` seconds). The value must be finite and greater than zero;
 `null`, booleans and nonpositive values are rejected. This setting is separate
@@ -830,10 +879,52 @@ identify it. These conventions are stored only in `materials[i].metadata`;
 there is no top-level `metadata`, including when all materials share a color.
 An interrupted or failed operation does not publish a partial directory.
 
+Set `operation.save_inputs: true` on inference to also write LQ and GT float32
+EXR pictures. The existing SR filenames and `frames[].output` stay the same;
+the extra filenames end in `-lq.exr` and `-gt.exr`, and each frame row adds
+`lq` and `gt` paths with the same source frame and time. LQ retains its smaller
+dimensions. The default is `false`; inference computes no metrics.
+
 Change `type` to `evaluation` to record the same per-frame metrics, conditions,
 and frame-weighted aggregation used by training. Its new output directory
 contains one JSON report per named dataset. The result includes `source`,
 `data_types`, `evaluations` (the complete named reports), and `paths`.
+
+Evaluation accepts `operation.baselines`, a list of unique interpolation names:
+`nearest`, `bilinear`, `bicubic`, `b-spline`, `mitchell`, `lanczos2`, `lanczos3`,
+and `lanczos4`. The default is `[]`. For example, `baselines: [bilinear, bicubic,
+lanczos4]` compares the same prepared LQ, resized by pixtreme to the GT dimensions,
+with the model output. Every baseline uses the same GT, frame correspondence,
+region, clipping policy and metrics, including the short final video delivery.
+Reports contain `baselines.<interpolation>` with per-frame, per-material and
+frame-weighted totals; material conditions identify the interpolation and value
+policy. Comparison does not reread the source or repeat its codec processing.
+
+Set `operation.export_lq: true` on evaluation to save the actual compressed LQ
+as MP4 without another encode. This requires temporally compressed video stream
+data; image data, custom data types and uncompressed video are rejected with a
+reason. Each MP4 is `lq/<dataset ordinal>-<material ordinal>.mp4` under the
+evaluation output directory, using zero-based six-digit ordinals. Its HEVC
+access units and display timing are the ones supplied to the LQ decoder. All
+MP4s and JSON reports are published together after the operation succeeds.
+The default is `false`, and enabling export does not change LQ pixels or metrics.
+
+Video evaluation data (`video_evaluation` and `video_stream_evaluation`) accepts
+one `value_clipping` setting in each data entry. Inference uses that same setting
+from its selected evaluation data. It is independent of interpolation selection
+and picture saving; the operation has no second clipping flag.
+
+| Video `value_clipping` | GT/LQ supplied to the network | Metric reference GT | Metric candidate (SR or interpolation) | Saved SR/LQ/GT pictures |
+|---|---|---|---|---|
+| `codec_only` (default) | Preserve values | Preserve values | Preserve values | Preserve values |
+| `metrics_and_output` | Preserve values | Preserve values | Clamp to [0, 1] | Clamp to [0, 1] |
+
+The value policy is recorded in evaluation conditions and each inference
+material's metadata. Color conversion and preparation preserve negative and
+above-one values under both video policies. Codec input conversion retains its
+existing format requirements. Image data keeps its existing `codec_only` and
+`color_and_metrics` choices; it does not accept `metrics_and_output`. Conversely,
+video evaluation does not accept the image policy `color_and_metrics`.
 
 ```yaml
 imports: [my_model.components]
@@ -1402,6 +1493,8 @@ Use a separate destination for each material whose LQ you want to retain.
 | `gop_aligned` | `false`; constrain selected starts to GOP boundaries when enabled. |
 | `scene_cut_probability` | `0.0`; mixing needs at least two frames and two distinct materials. Evaluation forbids mixing. |
 | `crop_size` | `null`, or GT crop size divisible by `scale`, selected before LQ reduction and temporal compression; it is the final GT size unless `patch_size` is set. Clips can mix source dimensions when a common crop is set. |
+| `crop_grid` | Training only: `1`; positive integer spacing of crop origins in original LQ pixels. Applies before compression and to final patches, together with every field's pixel alignment. It constrains positions, not crop/patch sizes. |
+| `material_seed` | `null`, or a nonnegative integer controlling video material/clip selection, crops, augmentation and compression choices independently of `train.seed`. A new run resolves omitted values once and records them in its configuration/checkpoints. Available for training and evaluation. |
 | `augment` | `false`; evaluation requires `false`. Transpose must preserve batch dimensions. |
 | `colorspace`, `gamma` | `Rec.709`, `Rec.709`; RGB color of GT and decoded LQ. With `temporal_compression`, the encoder input primaries/transfer and HEVC declaration come from the source, independently of these settings. |
 | `temporal_compression` | `null`, or a HEVC settings mapping as below. |
@@ -1412,6 +1505,35 @@ Use a separate destination for each material whose LQ you want to retain.
 | `patches_per_clip` | Training only: `1`; positive integer number of consecutive samples from each decoded/compressed clip. Values above `1` require `patch_size`. Independent of `train.batch_size`; a clip's samples may span batches. |
 | `sampling` | Training only: `material` (choose a material uniformly, then an eligible start), or `uniform_start` (choose uniformly among all eligible material/start pairs). |
 | `batch_mode` | Training only: `independent` (default), or `contiguous` (split each prepared temporal sequence into consecutive clips within a batch). Receives `train.batch_size` through the data type's batch sampler. |
+
+With `crop_grid: 8` and `scale: 2`, pre-compression crops start at multiples of
+16 GT pixels. Final patch origins also obey that grid and the common pixel
+alignment of GT, LQ and auxiliary fields. Their positions, added to the source
+crop origins, remain multiples of eight original LQ pixels. Patch dimensions
+need only satisfy the existing scale and field alignment constraints.
+Leaving `crop_grid` unset retains the existing sample sequence and RNG draws.
+
+For repeatable video inputs, set `data.train.material_seed` explicitly. At new
+run start, an omitted/null seed is chosen once. Video evaluation entries with
+an omitted seed inherit the training video's material seed; when training uses
+an image/custom dataset, each video evaluation entry gets its own seed. Explicit
+evaluation seeds are preserved. `config.yaml` and checkpoint configurations
+record the resolved values, so reusing them reproduces the video inputs.
+Configuration validation keeps omitted seeds null and does not choose random
+values. Resume restores each saved seed; an explicitly different seed is
+rejected. Checkpoints without material seeds retain null and continue using
+`train.seed`, preserving their original samples. Direct dataset construction
+also uses its supplied `seed` when `material_seed` is null.
+
+For evaluation and inference operations, override a video's material seed with
+`operation.data.<name>.material_seed`. With a checkpoint input, omitted/null values
+default to the saved evaluation entry's seed, then the saved training video's seed,
+then the saved `train.seed`. With a weight-file input, omitted/null values use
+`operation.seed`; explicit material seeds take precedence. Explicit zero is a valid
+override. Results record effective video
+seeds by dataset name in `source.material_seeds`; evaluation preprocessing
+conditions also include the resolved `material_seed`. These video settings do
+not change image dataset randomness.
 
 `sampling: uniform_start` counts starts after applying `frames`, `frame_step`,
 `time_range` and `gop_aligned`. Materials too short to supply a full clip
@@ -1572,6 +1694,8 @@ data:
     frames: 10
     scale: 2
     crop_size: 512
+    crop_grid: 8
+    material_seed: 17
     patch_size: 128
     patches_per_clip: 16
     augment: true
