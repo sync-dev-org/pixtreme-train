@@ -24,8 +24,8 @@ For a uv project, use `uv add pixtreme-train` or
 `uv add 'pixtreme-train[export]'`.
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
-`docstring-parser>=0.16`, NumPy, `Pillow>=11`, `pixtreme>=3.2.1`,
-`pixtreme-transport>=0.65.0`, `pixtreme-transport-ffmpeg>=0.12.0`,
+`docstring-parser>=0.16`, NumPy, `pixtreme>=3.3.0`,
+`pixtreme-transport>=0.66.0`, `pixtreme-transport-ffmpeg>=0.12.0`,
 `pixtreme-transport-nvdec>=0.19.0`, `pixtreme-transport-nvenc>=0.19.0`,
 `pixtreme-transport-video>=0.5.0`, `pydantic>=2.9`, `pydantic-core`,
 `PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=2.7.0`, and the
@@ -2569,6 +2569,24 @@ saved or reused checkpoint, or `None` when none is available. After catching thi
 exception, end the process and start a new process using `--resume`; do not
 continue training in that process, because the CUDA state may be unusable.
 Shutdown bounds its process joins and terminates a supplier that does not return. Unfinished native calls do not prevent the caller's process from exiting.
+
+### Migration from 0.26.x to 0.27.0
+
+Version 0.27.0 requires pixtreme 3.3.0 or later and `pixtreme-transport` 0.66.0
+or later. Update them together with pixtreme-train.
+
+pixtreme 3.3.0 raises `TypeError` instead of `ValueError` when an argument that
+takes a pixtreme value, device or stream receives a value of another type. Errors
+in the contents of a value of the right type, such as its shape, dtype or device
+name, still raise `ValueError`. Trainer modules that catch `ValueError` for such
+type mismatches in their own pixtreme calls, or whose tests expect it, change to
+`TypeError`. The [pixtreme changelog](https://sync-dev-org.github.io/pixtreme/changelog/)
+lists all of its changes.
+
+pixtreme-train no longer declares Pillow as a runtime dependency, because its
+code does not use Pillow. A trainer module or program that imports `PIL` and
+obtained Pillow only through pixtreme-train declares Pillow in its own
+dependencies.
 
 ### Migration from 0.25.x to 0.26.0
 
