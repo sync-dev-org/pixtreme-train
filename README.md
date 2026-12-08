@@ -24,11 +24,11 @@ For a uv project, use `uv add pixtreme-train` or
 `uv add 'pixtreme-train[export]'`.
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
-`docstring-parser>=0.16`, NumPy, `Pillow>=11`, `pixtreme>=2.35.0`,
-`pixtreme-transport-ffmpeg>=0.10.0`, `pixtreme-transport-nvdec>=0.15.1`,
-`pixtreme-transport-nvenc>=0.16.0`, `pixtreme-transport-video>=0.2.0`,
-`pydantic>=2.9`, `PyYAML>=6`, and
-`torch>=2.11`. The `export` extra adds `tensoracle[convert]>=2.7.0`, and the
+`docstring-parser>=0.16`, NumPy, `Pillow>=11`, `pixtreme>=3.2.1`,
+`pixtreme-transport>=0.65.0`, `pixtreme-transport-ffmpeg>=0.12.0`,
+`pixtreme-transport-nvdec>=0.19.0`, `pixtreme-transport-nvenc>=0.19.0`,
+`pixtreme-transport-video>=0.5.0`, `pydantic>=2.9`, `pydantic-core`,
+`PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=2.7.0`, and the
 `server` extra adds `fastapi>=0.115` and `uvicorn>=0.30`. From tensoracle 2.9,
 importing tensoracle loads a TensorRT runtime first, so weight export and
 calibration need either a host TensorRT runtime (`libnvinfer.so.11`) or the
@@ -39,11 +39,11 @@ with tensoracle's `ImportError` naming both causes.
 | --- | --- |
 | Read/write YAML, `Option`, `plain`, `resolve_config` | PyYAML; resolving a data type or an `imports` module also loads that component's Python dependencies. Built-in image data resolution loads torch and pixtreme for types and color validation, without CUDA initialization or allocation. |
 | Image preprocessing, standard training and evaluation, PSNR/SSIM/VMAF | NVIDIA GPU, compatible driver and CUDA-enabled pixtreme/torch. Current pixtreme wheels require CUDA 13.x, driver R580 or later, and compute capability 7.5 or later. The selected torch wheel and its CUDA runtime must also match the driver. |
-| Video indexing and clip packet demux | `pixtreme-transport-ffmpeg>=0.10.0`, using its Python `Demuxer` and CPU `VideoDecoder.receive_info()` APIs. Indexing requires no GPU, and neither operation starts an external command. |
+| Video indexing and clip packet demux | `pixtreme-transport-ffmpeg`, using its Python `Demuxer` and CPU `VideoDecoder.receive_info()` APIs. Indexing requires no GPU, and neither operation starts an external command. |
 | Video source decoding | `pixtreme-transport-nvdec` for codec/format combinations supported by the selected GPU; otherwise `pixtreme-transport-ffmpeg` for software decoding and upload to GPU PixelBuffers. Both paths require a compatible NVIDIA GPU/driver for subsequent pixel processing. Inputs unsupported by both decoders are rejected before training or evaluation. |
-| Whole-video evaluation input (`VideoStreamEvaluationDataset.stream`) | `pixtreme-transport-video>=0.2.0`, using its `VideoEntrance` to decode each video from its first frame with the decoder selected for that material (NVDEC or FFmpeg). Colour attributes that the bitstream does not declare come from the container's colour declaration. No external command is started. |
+| Whole-video evaluation input (`VideoStreamEvaluationDataset.stream`) | `pixtreme-transport-video`, using its `VideoEntrance` to decode each video from its first frame with the decoder selected for that material (NVDEC or FFmpeg). Colour attributes that the bitstream does not declare come from the container's colour declaration. No external command is started. |
 | `temporal_compression`, `encode_hevc` | `pixtreme-transport-nvenc`, HEVC NVENC support (NVENC API 13.0, driver R580 or later), and NVDEC support for the selected encoded format. Source and compressed LQ decoding use the same process. |
-| Compressed evaluation LQ export (`stream(..., lq_path=...)`) | `pixtreme-transport-video>=0.2.0`, using its `PacketWriter` to write the NVENC access units to MP4 without re-encoding. No external command is started. |
+| Compressed evaluation LQ export (`stream(..., lq_path=...)`) | `pixtreme-transport-video`, using its `PacketWriter` to write the NVENC access units to MP4 without re-encoding. No external command is started. |
 | `export_weights`, `calibrate` | The `export` extra. Export restores weights on the CPU; calibration also requires the GPU evaluation conditions above. |
 
 The library checks missing CUDA support and video codec capabilities before the
@@ -68,7 +68,7 @@ of every correctness check.
 The **measured GPU reference environment** for the x3/absolute resize,
 independent color, EXR half, training precision, individual execution-option,
 and calibration numerical comparisons below is Linux x86_64, CPython `3.13.7`,
-torch `2.14.1+cu132`, CUDA `13.2`, pixtreme `2.34.0`, NumPy `2.5.4`, and an
+torch `2.14.1+cu132`, CUDA `13.2`, pixtreme `3.2.1`, NumPy `2.5.4`, and an
 NVIDIA RTX A6000. The image comparisons also record driver `616.92` and CuPy
 `14.2.0`. Their bounds apply to the stated inputs, algorithms and execution
 environment.
@@ -1218,7 +1218,7 @@ are height x width; tensor shapes include the channel axis where shown.
 | `augment_images` | CPU integer tensors with different image dimensions; horizontal flip, then vertical flip, then transpose on the last two axes, all eight selections. | Exact values; original tensors unchanged. |
 | Pipeline `crop` | 48x48 coordinate ramps, GT patch `16` and LQ `8`; an additional GT reduction gives patches `8`/`4`. Corresponding LQ equals the area average of the selected GT region. | Float32 tolerance; the same numbered sample reproduces exactly. |
 | `apply_clip` | Three identical 32x40 frames, sampled blur sigma/compression quality/noise intensity, crop `16`, seeds `19`/`23`, sample `7`; compare with applying the once-selected values to one frame. | Exact pixels and final generator state. |
-| `color` with linear-light resize | 16x16 ACES linear grid containing `-0.1`/`1.4`; independently area-average the linear values and call public `pixtreme.color.rgb_to_rgb`, retaining each branch's final color. | `atol=rtol=1e-5` for this composed reference. |
+| `color` with linear-light resize | 16x16 ACES linear grid containing `-0.1`/`1.4`; independently area-average the linear values and call public `pixtreme.color.convert`, retaining each branch's final color. | `atol=rtol=1e-5` for this composed reference. |
 | `value_clipping` | The float32 EXR values above are retained by `codec_only`; `color_and_metrics` matches `torch.clamp(0,1)` after color conversion and before evaluation. | Pixels exact; evaluation metrics use scalar tolerance. |
 | Registered degradation extensions | Identity custom operation with an amount drawn from `[0.1,0.9]`, sample numbers `0`, `7`, `2**32`; compare bulk processing with the single-sample call order and selected values. | Calls, draws and returned sample pixels exact. The extension provides the reference for its own mathematics. |
 
@@ -1260,7 +1260,7 @@ input color afterward.
 ACES2065-1 uses the ACES white `(0.32168, 0.33767)`; sRGB/Rec.709 and Rec.2020
 use D65 `(0.3127, 0.3290)`. Differing whites use
 [Bradford adaptation](https://www.color.org/specifications/ICC.1-2022-05.pdf),
-matching the public `rgb_to_rgb` default, without tone mapping.
+matching the public `convert` default, without tone mapping.
 The transfer references use the published
 [sRGB equations](https://registry.color.org/rgb-registry/srgb), BT.709 equations,
 and [ST 2084 PQ equations in BT.2100](https://www.itu.int/rec/R-REC-BT.2100-3-202502-I/en).
@@ -1337,17 +1337,17 @@ pixtreme's output-storage conversion:
 ```python
 import numpy as np
 import torch
-from pixtreme.color import rgb_to_rgb
+from pixtreme.color import convert
 
 from pixtreme.train.common import rgb_frame
 
 stream = torch.cuda.current_stream(image.__dlpack_device__()[1])
 rgb = rgb_frame(image)
 rgb.wait(stream)
-linear = rgb_to_rgb(
+linear = convert(
     rgb,
-    output_colorspace="ACES2065-1",
-    output_gamma="linear",
+    colorspace="ACES2065-1",
+    gamma="linear",
     dtype="float32",
     stream=stream,
 )
@@ -1720,7 +1720,7 @@ random choices are unchanged.
 To reduce source YCbCr without passing the LQ pixels through RGB, set
 `lq_resize: ycbcr` in the video data entry and enable `temporal_compression`.
 The reader preserves the source PixelBuffer's format, bit depth and color
-declarations. On the GPU, pixtreme's `from_pixel_buffer` expands it to a float32
+declarations. On the GPU, pixtreme's `to_frame` expands it to a float32
 YCbCr Frame, `transform.resize` applies area reduction, and `to_pixel_buffer`
 converts once to the encoder input. Source primaries, transfer, matrix, range
 and chroma position govern unpacking. Source primaries and transfer also govern
@@ -1731,8 +1731,6 @@ GT and decoded LQ remain RGB in the configured `colorspace`/`gamma`. Crops still
 precede reduction; patches and augmentation still follow compression. The
 default `lq_resize: rgb` converts to source RGB before reduction and compression;
 conversion to the configured training color follows decode.
-This option requires pixtreme's public `from_pixel_buffer`, `transform.resize`
-and `to_pixel_buffer` interfaces; it is supported with pixtreme 2.27.5.
 
 Supported version-two RGB checkpoints written before `lq_resize` was added
 retain their implicit `rgb` meaning, for both training and evaluation data.
@@ -2571,6 +2569,31 @@ saved or reused checkpoint, or `None` when none is available. After catching thi
 exception, end the process and start a new process using `--resume`; do not
 continue training in that process, because the CUDA state may be unusable.
 Shutdown bounds its process joins and terminates a supplier that does not return. Unfinished native calls do not prevent the caller's process from exiting.
+
+### Migration from 0.25.x to 0.26.0
+
+Version 0.26.0 requires pixtreme 3.2.1 or later and cannot run with pixtreme 2.
+Update pixtreme and every installed `pixtreme-transport` package together to at
+least the versions listed under the declared runtime dependencies. An environment
+that stays on pixtreme 2 must lock pixtreme-train 0.25.0 together with the pixtreme
+and transport versions it already uses, because 0.25.0 declares no upper bounds.
+
+The arguments of pixtreme-train's own functions are unchanged, including integer
+`device` arguments such as `decode_hevc(..., device=0)`. Trainer modules that call
+pixtreme directly, or that use the Frames, PixelBuffers and NDArrays passed to or
+returned by pixtreme-train, follow pixtreme's own changes:
+
+| pixtreme 2 usage | pixtreme 3 usage |
+| --- | --- |
+| `pixtreme.color.rgb_to_rgb`, `rgb_to_ycbcr`, `ycbcr_to_rgb` | `pixtreme.color.convert` |
+| Assigning `frame.colorspace`, `gamma`, `matrix`, `range`, `bit_depth` or `channels` | `frame = pixtreme.core.relabel(frame, colorspace=...)` |
+| Integer devices such as `device=0`, or comparing `frame.device` with an integer | `device="cuda:0"` or `pixtreme.core.Device("cuda", 0)` |
+| Relying on the current CUDA device when reading or generating an image | Pass `device` explicitly; an omitted device no longer follows the current one |
+| Reusing or releasing borrowed storage as soon as `clone()` returns | Wait for the copy first, for example with `result.synchronize()` |
+| `except pixtreme.CUDAError` | `except pixtreme.DeviceError` |
+
+The [pixtreme changelog](https://sync-dev-org.github.io/pixtreme/changelog/) lists
+all of its changes.
 
 ### Migration of video temporal-compression color
 
