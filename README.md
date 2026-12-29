@@ -24,11 +24,11 @@ For a uv project, use `uv add pixtreme-train` or
 `uv add 'pixtreme-train[export]'`.
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
-`docstring-parser>=0.16`, NumPy, `pixtreme>=3.10.1`,
-`pixtreme-transport>=0.72.0`, `pixtreme-transport-ffmpeg>=0.15.4`,
+`docstring-parser>=0.16`, NumPy, `pixtreme>=3.11.2`,
+`pixtreme-transport>=0.78.0`, `pixtreme-transport-ffmpeg>=0.15.4`,
 `pixtreme-transport-nvdec>=0.21.0`, `pixtreme-transport-nvenc>=0.21.0`,
-`pixtreme-transport-video>=0.11.0`, `pydantic>=2.9`, `pydantic-core`,
-`PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=3.1.0`, and the
+`pixtreme-transport-video>=0.21.0`, `pydantic>=2.9`, `pydantic-core`,
+`PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=3.8.0`, and the
 `server` extra adds `fastapi>=0.115` and `uvicorn>=0.30`. Weight export and
 calibration use tensoracle's checkpoint conversion, which does not load a
 TensorRT runtime; neither needs `libnvinfer` or the `tensoracle[tensorrt]`
