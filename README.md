@@ -681,10 +681,13 @@ pointing to the last published checkpoint shown in the job's status. The
 checkpoint, rather than a database counter, determines resumed samples and RNG.
 
 The training and operation clients follow the accepted job until it ends. Each
-HTTP request has a finite ten-second timeout; the job may take longer. Success
-prints the last checkpoint path for training or a JSON result for an operation
-and returns `0`. Input errors return `2`, supply timeouts return `75`, and the
-client's SIGINT and SIGTERM request cancellation and return `130` and `143`.
+HTTP request has a finite ten-second timeout. The job may take longer. If the
+job database is temporarily locked, the server returns HTTP 503. The clients
+retry status checks and cancellation for accepted jobs after this response.
+A successful job prints the last checkpoint path for training or a JSON result
+for an operation and returns `0`. Input errors return `2`, supply timeouts
+return `75`, and the client's SIGINT and SIGTERM request cancellation and return
+`130` and `143`.
 Cancellation records the signal before stopping execution. Training saves only
 completed updates and discards incomplete evaluation results. Operations stop
 without a checkpoint requirement and do not report incomplete results as success.
@@ -853,8 +856,10 @@ decoded-frame receive, and reader-close wait, rather than the complete operation
 or model computation. The server's existing queue monitor enforces the deadline
 outside the job interpreter, reclaims its process group, and records a failed
 job with exit code `75`, no successful result, and the source, stage and timeout
-reason. API queries and other jobs remain available; the recovered slot can run
-the next queued job. The server does not retry the operation automatically.
+reason. The monitor rechecks an expired wait after a grace of about one second, so
+a read that returns just after its limit can still succeed. API queries and other
+jobs remain available; the recovered slot can run the next queued job. The server
+does not retry the operation automatically.
 
 The deadline is enforced for jobs run by the server, including command
 submissions. A Python caller of `execute_job` can provide `video_read_progress`
