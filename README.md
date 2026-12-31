@@ -24,7 +24,7 @@ For a uv project, use `uv add pixtreme-train` or
 `uv add 'pixtreme-train[export]'`.
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
-`docstring-parser>=0.16`, NumPy, `pixtreme>=3.15.2`,
+`docstring-parser>=0.16`, NumPy, `pixtreme>=3.16.0`,
 `pixtreme-transport>=0.86.0`, `pixtreme-transport-ffmpeg>=0.21.0`,
 `pixtreme-transport-nvdec>=0.27.0`, `pixtreme-transport-nvenc>=0.24.0`,
 `pixtreme-transport-video>=0.27.0`, `pydantic>=2.9`, `pydantic-core`,
