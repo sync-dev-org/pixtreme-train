@@ -25,7 +25,7 @@ For a uv project, use `uv add pixtreme-train` or
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
 `docstring-parser>=0.16`, NumPy, `pixtreme>=3.15.2`,
-`pixtreme-transport>=0.85.0`, `pixtreme-transport-ffmpeg>=0.21.0`,
+`pixtreme-transport>=0.86.0`, `pixtreme-transport-ffmpeg>=0.21.0`,
 `pixtreme-transport-nvdec>=0.27.0`, `pixtreme-transport-nvenc>=0.24.0`,
 `pixtreme-transport-video>=0.26.0`, `pydantic>=2.9`, `pydantic-core`,
 `PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=3.10.0`, and the
@@ -1555,8 +1555,11 @@ conditions also include the resolved `material_seed`. These video settings do
 not change image dataset randomness.
 
 `sampling: uniform_start` counts starts after applying `frames`, `frame_step`,
-`time_range` and `gop_aligned`. Materials too short to supply a full clip
-contribute no starts. The registered data type selects the material, so direct
+`time_range` and `gop_aligned`. Materials without a full clip contribute
+no starts for uncut clips. Before training, one warning lists each
+such path, the maximum number of frames available under these settings and
+the number required. It distinguishes unused materials from those that can
+only contribute to scene cuts. The registered data type selects the material, so direct
 numbered access and training supply use the same population; the material index
 in `(number, material)` does not constrain this mode. Leaving `sampling` unset
 keeps existing material choices, clips and random draws.
@@ -1580,6 +1583,8 @@ or time/GOP restrictions, supply longer or additional eligible materials, or
 use probability `1` only when every cut can succeed. Lowering the probability
 requires that the uncut branch can also succeed. Contiguous mode only needs
 one material able to supply a complete clip; shorter materials remain accepted.
+The same warning applies in contiguous mode. A shorter material can contribute
+only after a scene cut from a full-clip source of the same width and height.
 
 Positive probabilities with just one expanded material or `frames: 1` emit a
 Python `warnings` warning before training and continue without scene cuts.
