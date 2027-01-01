@@ -24,8 +24,8 @@ For a uv project, use `uv add pixtreme-train` or
 `uv add 'pixtreme-train[export]'`.
 
 The declared runtime dependencies are `cupy-cuda13x[ctk]>=14.1`,
-`docstring-parser>=0.16`, NumPy, `pixtreme>=3.16.1`,
-`pixtreme-transport>=0.87.1`, `pixtreme-transport-ffmpeg>=0.23.0`,
+`docstring-parser>=0.16`, NumPy, `pixtreme>=3.16.3`,
+`pixtreme-transport>=0.87.1`, `pixtreme-transport-ffmpeg>=0.24.0`,
 `pixtreme-transport-nvdec>=0.28.0`, `pixtreme-transport-nvenc>=0.25.0`,
 `pixtreme-transport-video>=0.33.0`, `pydantic>=2.9`, `pydantic-core`,
 `PyYAML>=6`, `schedulefree>=1.4.1`, and `torch>=2.11`. The `export` extra adds `tensoracle[convert]>=3.11.0`, and the
